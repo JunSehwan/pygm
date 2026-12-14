@@ -108,6 +108,7 @@ function makeFeedbackStatus(feedbacks = {}) {
 }
 
 function validatePayload(payload = {}) {
+  if(payload.mannerScore!=null && (!Number.isInteger(payload.mannerScore)||payload.mannerScore<1||payload.mannerScore>5))throw new HttpsError("invalid-argument","매너 별점은 1~5점입니다.");
   const meetingResult = String(payload.meetingResult || "");
   if (!MEETING_RESULTS.has(meetingResult)) {
     throw new HttpsError("invalid-argument", "오늘 실제 만남 여부를 확인해주세요.");
@@ -166,6 +167,8 @@ function sanitizePayload(payload = {}, { matchId, applicationId, counterpartAppl
       meetingResult === "met" && continueMeetingIntent === "yes",
     meetAgainIntent: continueMeetingIntent,
     meetingMood,
+    ...(meetingResult==="met" && Number.isInteger(payload.mannerScore)?{mannerScore:payload.mannerScore}:{}),
+    ...(meetingResult==="met" && typeof payload.mannerDiscomfort==="boolean"?{mannerDiscomfort:payload.mannerDiscomfort}:{}),
     discomfortReasons,
     discomfortOtherText:
       discomfortReasons.includes("other") ? cleanText(payload.discomfortOtherText, 300) : "",
@@ -222,7 +225,7 @@ exports.submitTwoWeeksFeedback = onCall(
 
     // 링크 토큰만 아는 다른 사용자가 피드백을 대신 제출하지 못하도록
     // 현재 인증 세션이 실제 신청자 소유인지 한 번 더 확인한다.
-    await assertApplicationOwner(request, applicationId, { allowAdmin: false });
+    await assertApplicationOwner(request, applicationId, { allowAdmin: false, allowQaAdmin: true });
 
     const matchRef = db.collection("twoweeksMatches").doc(matchId);
     const privateRef = db.collection("twoweeksFeedbackPrivate").doc(matchId);
@@ -237,8 +240,12 @@ exports.submitTwoWeeksFeedback = onCall(
 
       const match = { id: matchSnap.id, ...matchSnap.data() };
       const privateData = privateSnap.exists ? privateSnap.data() || {} : {};
-      const feedbackTokens = privateData.feedbackTokens || match.feedbackTokens || {};
-      const feedbacks = privateData.feedbacks || match.feedbacks || {};
+      // A partially migrated match can have a private document with an empty
+      // map while the other participant's legacy response still resides in
+      // the match. An empty {} is truthy, so `private || legacy` drops data.
+      // Merge both sources, preferring private records for overlapping IDs.
+      const feedbackTokens = { ...(match.feedbackTokens || {}), ...(privateData.feedbackTokens || {}) };
+      const feedbacks = { ...(match.feedbacks || {}), ...(privateData.feedbacks || {}) };
       const tokenEntry = feedbackTokens?.[applicationId] || {};
       if (!secureTokenEquals(String(tokenEntry.token || ""), token)) {
         throw new HttpsError("permission-denied", "만료되었거나 올바르지 않은 피드백 링크입니다.");
@@ -295,8 +302,13 @@ exports.submitTwoWeeksFeedback = onCall(
         {
           matchId,
           participantApplicationIds: participantIds,
-          feedbacks: { [applicationId]: feedback },
+          // Persist the full, transaction-validated feedback set. When an old
+          // match still stores the first response in the legacy public field,
+          // saving only the current response here would discard that first
+          // response as soon as match.feedbacks is deleted below.
+          feedbacks: nextFeedbacks,
           feedbackTokens: {
+            ...feedbackTokens,
             [applicationId]: {
               ...tokenEntry,
               token: tokenEntry.token || token,
@@ -340,3 +352,7 @@ exports.submitTwoWeeksFeedback = onCall(
     return response || { ok: true };
   }
 );
+
+// Pure helpers exported only from this module for local regression tests.
+// They are not deployed as standalone callables from functions/index.js.
+exports.__test = { makeFeedbackSummary, makeFeedbackStatus, hasContactConsent, sanitizePayload };

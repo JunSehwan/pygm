@@ -1,3 +1,4 @@
+import { isRegistrationImageCandidate, IMAGE_INPUT_MAX_BYTES } from "../TwoWeeksRegister/registrationUploadPolicy.mjs";
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { FiCheck, FiExternalLink, FiFileText, FiX } from "react-icons/fi";
@@ -477,7 +478,7 @@ export default function MyProfileEditModal({
                     />
                   </SignalField>
 
-                  <SignalField number="3" title="종교" wide>
+                  {application?.consents?.religionSensitive === true ? <SignalField number="3" title="종교" wide>
                     <div className="grid gap-3 md:grid-cols-2">
                       <div>
                         <MiniFieldLabel>현재 종교</MiniFieldLabel>
@@ -490,7 +491,7 @@ export default function MyProfileEditModal({
                         />
                       </div>
                     </div>
-                  </SignalField>
+                  </SignalField> : null}
 
                   <SignalField number="4" title="흡연" wide>
                     <div className="grid gap-3 md:grid-cols-2">
@@ -595,7 +596,7 @@ export default function MyProfileEditModal({
                 <FieldError>{errors.preferredAgeRange}</FieldError>
                 <div className="mt-5 grid gap-4 sm:grid-cols-2">
                   <div><Label title="상대 흡연"/><SelectBox value={form.smokingPreference} onChange={v => update("smokingPreference",v)} options={SMOKING_PREFERENCE_OPTIONS} placeholder="흡연 허용 범위" error={errors.smokingPreference}/></div>
-                  <div><Label title="상대 종교"/><SelectBox value={form.religionPreference} onChange={v => update("religionPreference",v)} options={RELIGION_PREFERENCE_OPTIONS} placeholder="종교 수용 범위" error={errors.religionPreference}/></div>
+                  {application?.consents?.religionSensitive === true ? <div><Label title="상대 종교"/><SelectBox value={form.religionPreference} onChange={v => update("religionPreference",v)} options={RELIGION_PREFERENCE_OPTIONS} placeholder="종교 수용 범위" error={errors.religionPreference}/></div> : null}
                 </div>
                 <div className="mt-5"><Label title="원하는 상대의 음주"/><SelectBox value={form.preferredDrinking || ""} onChange={v => update("preferredDrinking",v)} options={DRINKING_PREFERENCE_OPTIONS} placeholder="선택사항"/></div>
                 <div className="mt-5"><Label title="상대방 스타일" sub="최대 3개"/><ChipGroup options={PREFERRED_STYLE_OPTIONS} value={form.preferredStyles || []} onChange={value => update("preferredStyles",value.slice(0,3))} error={errors.preferredStyles}/></div>
@@ -611,7 +612,7 @@ export default function MyProfileEditModal({
               sub="직업을 확인할 수 있는 자료를 제출해주세요. (명함·재직증명·학생증 등)"
             />
             <div className="rounded-2xl bg-white p-4 text-xs  leading-5 text-zinc-600">
-              주민등록번호 등 민감정보는 가리고 제출해주세요. JPG·PNG·WEBP, 최대 15MB까지 가능하며  인증자료는 상대방에게 공개되지 않습니다.
+              주민등록번호 등 민감정보는 가리고 제출해주세요. JPG·PNG·WEBP 원본 50MB까지 선택할 수 있고, 큰 이미지는 자동으로 줄여요. 인증자료는 상대방에게 공개되지 않습니다.
             </div>
 
             <div className="mt-4 grid gap-4 sm:grid-cols-2">
@@ -666,21 +667,56 @@ export default function MyProfileEditModal({
               disabled={saving}
               onChange={(event) => {
                 const file = event.target.files?.[0] || null;
-                if (file && !["image/jpeg", "image/png", "image/webp"].includes(file.type)) {
+                if (file && !isRegistrationImageCandidate(file)) {
                   setVerificationFile(null);
                   setErrors((prev) => ({ ...prev, verificationDocument: "JPG, PNG, WEBP 파일만 등록할 수 있습니다." }));
                   return;
                 }
-                if (file && file.size > 15 * 1024 * 1024) {
+                if (file && file.size > IMAGE_INPUT_MAX_BYTES) {
                   setVerificationFile(null);
-                  setErrors((prev) => ({ ...prev, verificationDocument: "15MB 이하 파일을 선택해주세요." }));
+                  setErrors((prev) => ({ ...prev, verificationDocument: "원본 50MB 이하 파일을 선택해주세요." }));
                   return;
                 }
                 setVerificationFile(file);
                 setErrors((prev) => ({ ...prev, verificationDocument: "" }));
               }}
-              className="mt-4 block w-full rounded-xl border border-blue-200 bg-white px-3 py-3 text-sm font-semibold text-zinc-700 file:mr-3 file:rounded-lg file:border-0 file:bg-zinc-950 file:px-3 file:py-2 file:text-xs file:font-bold file:text-white"
+              className="hidden"
             />
+            <div className="mt-4 rounded-2xl border border-dashed border-blue-200 bg-white p-4">
+              <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                <div>
+                  <div className="text-sm font-black text-zinc-900">새 인증자료 업로드</div>
+                  <p className="mt-1 text-xs leading-5 text-zinc-500">파일을 직접 선택하면 오른쪽 미리보기에 바로 표시됩니다.</p>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => verificationInputRef.current?.click()}
+                    disabled={saving}
+                    className="inline-flex h-11 items-center justify-center rounded-full bg-zinc-950 px-4 text-sm font-black text-white transition hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    파일 선택하기
+                  </button>
+                  {verificationFile ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setVerificationFile(null);
+                        setErrors((prev) => ({ ...prev, verificationDocument: "" }));
+                        if (verificationInputRef.current) verificationInputRef.current.value = "";
+                      }}
+                      disabled={saving}
+                      className="inline-flex h-11 items-center justify-center rounded-full border border-zinc-200 bg-white px-4 text-sm font-black text-zinc-700 transition hover:bg-zinc-50 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      선택 취소
+                    </button>
+                  ) : null}
+                </div>
+              </div>
+              <div className="mt-3 rounded-xl bg-[#f8fbff] px-4 py-3 text-xs font-semibold text-[#5f7591]">
+                {verificationFile ? `선택된 파일: ${verificationFile.name}` : "아직 선택한 파일이 없습니다. 위의 ‘파일 선택하기’ 버튼을 눌러 업로드해주세요."}
+              </div>
+            </div>
             <FieldError>{errors.verificationDocument}</FieldError>
             <div className="mt-3 flex justify-end">
               <button

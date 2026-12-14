@@ -322,7 +322,7 @@ export function isApplicationProfileEditable(application = {}) {
 
   const lockedStatuses = ["cancelled", "withdrawn", "rejected"];
   const activeMatchingStatuses = ["proposed", "pending", "accepted", "mutualAccepted", "confirmed", "meeting", "feedback_pending"];
-  const activeScheduleStatuses = ["ready", "needs_first_choice", "waiting_counterpart", "needs_final_choice", "place_pending", "confirmed", "schedule_confirmed"];
+  const activeScheduleStatuses = ["ready", "needs_first_choice", "waiting_counterpart", "needs_final_choice", "place_pending", "deposit_pending", "confirmed", "schedule_confirmed"];
   const terminalProposalStatuses = ["declined", "expired", "proposal_expired", "schedule_expired", "counterpart_expired", "cancelled", "canceled", "failed", "completed"];
 
   if (lockedStatuses.includes(status)) return false;
@@ -402,7 +402,7 @@ export function buildProfileEditInitialForm(application = {}) {
     interests: Array.isArray(application?.profileTraits?.interests) ? application.profileTraits.interests : [],
     preferredAgeMin: matchingPreferences.preferredAgeRange?.min ? String(matchingPreferences.preferredAgeRange.min) : "",
     preferredAgeMax: matchingPreferences.preferredAgeRange?.max ? String(matchingPreferences.preferredAgeRange.max) : "",
-    preferredDrinking: matchingPreferences.drinkingPreference || "",
+    preferredDrinking: matchingPreferences.drinkingPreference || matchingPreferences.preferredDrinking || "",
     preferredStyles: Array.isArray(matchingPreferences.preferredStyles) ? matchingPreferences.preferredStyles : [],
     preferredJobCategories: Array.isArray(matchingPreferences.preferredJobCategories) ? matchingPreferences.preferredJobCategories : [],
     additionalPreference: matchingPreferences.additionalPreference || "",
@@ -443,10 +443,7 @@ export function validateProfileEditForm(form = {}) {
 
   if (!form.marriagePlan) errors.marriagePlan = "결혼 의향을 선택해주세요.";
   if (!form.childrenPlan) errors.childrenPlan = "자녀 계획을 선택해주세요.";
-  if (!form.religion) errors.religion = "현재 종교를 선택해주세요.";
-  if (!form.religionPreference) errors.religionPreference = "상대방 종교에 대한 생각을 선택해주세요.";
   if (!form.smoking) errors.smoking = "흡연 여부를 선택해주세요.";
-  if (!form.smokingPreference) errors.smokingPreference = "상대방 흡연 허용 범위를 선택해주세요.";
   if (!form.drinkingFrequency) errors.drinkingFrequency = "음주 빈도를 선택해주세요.";
 
   if (!form.jobCategory) errors.jobCategory = "직업군을 선택해주세요.";

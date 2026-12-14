@@ -215,7 +215,7 @@ export function FileUploadBox({
       >
         <input
           type="file"
-          accept="image/png,image/jpeg,image/jpg,image/webp"
+          accept="image/png,image/jpeg,image/jpg,image/webp,image/heic,image/heif,.heic,.heif"
           className="hidden"
           onChange={(event) => {
             const selected = event.target.files?.[0];
@@ -233,6 +233,7 @@ export function FileUploadBox({
                 <FiImage className="shrink-0" />
                 <span className="truncate">{file.name}</span>
               </div>
+              <div className="mt-2 inline-flex rounded-full bg-white/95 px-3 py-1.5 text-[11px] font-black text-slate-800 shadow-sm">다른 파일로 변경하기</div>
             </div>
             {onRemove ? (
               <button
@@ -263,7 +264,8 @@ export function FileUploadBox({
               ) : null}
               <span className="break-keep">{label}</span>
             </div>
-            <div className="mt-1 text-xs text-slate-400">이미지 파일 (JPG, PNG, WEBP)</div>
+            <div className="mt-3 inline-flex rounded-full bg-slate-950 px-4 py-2 text-xs font-black text-white shadow-sm">파일 선택하기</div>
+            <div className="mt-2 text-xs text-slate-400">이미지 파일 (JPG, PNG, WEBP)</div>
           </>
         )}
       </label>

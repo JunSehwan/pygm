@@ -38,18 +38,28 @@ function getRemaining(deadline) {
 }
 
 export default function RecruitmentCountdown({
+  deadline = RECRUITMENT_CONFIG.deadline,
   compact = false,
   showSeconds = true,
+  onExpire,
   className = "",
 }) {
   const [remaining, setRemaining] = useState(EMPTY_REMAINING);
 
   useEffect(() => {
-    const update = () => setRemaining(getRemaining(RECRUITMENT_CONFIG.deadline));
+    let timer;
+    const update = () => {
+      const next = getRemaining(deadline);
+      setRemaining(next);
+      if (next.expired) {
+        window.clearInterval(timer);
+        onExpire?.();
+      }
+    };
+    timer = window.setInterval(update, 1000);
     update();
-    const timer = window.setInterval(update, 1000);
     return () => window.clearInterval(timer);
-  }, []);
+  }, [onExpire,deadline]);
 
   const units = useMemo(() => {
     const rows = [
@@ -64,7 +74,7 @@ export default function RecruitmentCountdown({
   if (remaining.expired) {
     return (
       <div className={`font-bold text-rose-600 ${className}`} role="status">
-        {RECRUITMENT_CONFIG.cohortLabel} 모집이 마감됐어요
+        {RECRUITMENT_CONFIG.cohortLabel}가 마감됐어요
       </div>
     );
   }
@@ -76,6 +86,14 @@ export default function RecruitmentCountdown({
     >
       {units.map((unit, index) => (
         <div key={unit.key} className="flex items-center">
+          {index > 0 ? (
+            <span
+              aria-hidden="true"
+              className={`font-black text-slate-400 ${compact ? "mr-1.5 text-xs" : "mr-1.5 text-xs md:mr-3 md:text-base"}`}
+            >
+              :
+            </span>
+          ) : null}
           <div
             className={`flex items-baseline justify-center rounded-xl bg-slate-950 text-white shadow-sm ${
               compact
@@ -98,14 +116,6 @@ export default function RecruitmentCountdown({
               {unit.label}
             </span>
           </div>
-          {index < units.length - 1 ? (
-            <span
-              aria-hidden="true"
-              className={`font-black text-slate-400 ${compact ? "ml-1.5 text-xs" : "ml-1.5 text-xs md:ml-3 md:text-base"}`}
-            >
-              :
-            </span>
-          ) : null}
         </div>
       ))}
     </div>

@@ -1,9 +1,8 @@
 import Head from "next/head";
 import { useRouter } from "next/router";
 import { useEffect, useState } from "react";
-import { signInAnonymously } from "firebase/auth";
-import { getFunctions, httpsCallable } from "firebase/functions";
-import { auth } from "firebaseConfig";
+import { httpsCallable } from "firebase/functions";
+import { getFeedbackFunctionCandidates, callFeedbackWithAvailableAuth } from "lib/twoWeeksFeedbackAuth";
 
 const TAGS = [
   ["easy_meeting", "실제로 만나서 좋았어요"],
@@ -14,22 +13,9 @@ const TAGS = [
   ["would_recommend", "주변에 추천하고 싶어요"],
 ];
 
-async function ensureAuth() {
-  try {
-    if (typeof auth.authStateReady === "function") {
-      await auth.authStateReady();
-    }
-  } catch {
-    // 초기 인증 복원 실패 시 아래 익명 로그인 fallback을 사용한다.
-  }
-
-  if (auth.currentUser) return auth.currentUser;
-  return (await signInAnonymously(auth)).user;
-}
-
 export default function ReviewPage() {
   const router = useRouter();
-  const [token, setToken] = useState("");
+  const [access, setAccess] = useState(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [submitted, setSubmitted] = useState(false);
@@ -44,7 +30,10 @@ export default function ReviewPage() {
   useEffect(() => {
     if (!router.isReady) return;
     const cleanToken = String(router.query.token || "").trim();
-    setToken(cleanToken);
+    let active = true;
+    setAccess(null);
+    setLoading(true);
+    setError("");
     if (!cleanToken) {
       setError("후기 링크가 올바르지 않습니다.");
       setLoading(false);
@@ -52,18 +41,22 @@ export default function ReviewPage() {
     }
     (async () => {
       try {
-        await ensureAuth();
-        const fn = httpsCallable(getFunctions(undefined, "asia-northeast3"), "resolveTwoWeeksMarketingAccess");
-        const res = await fn({ token: cleanToken, type: "review" });
+        const candidates = await getFeedbackFunctionCandidates();
+        const { result: res, functions } = await callFeedbackWithAvailableAuth(
+          candidates, "resolveTwoWeeksMarketingAccess", { token: cleanToken, type: "review" }
+        );
+        if (!active) return;
+        setAccess({ token: cleanToken, functions });
         setDisplayLabel(res.data?.displayLabel || "익명 회원");
         setDashboardPath(res.data?.dashboardPath || "/2weeks/proposal/dashboard");
         setSubmitted(Boolean(res.data?.submitted));
       } catch (e) {
-        setError(e?.message?.replace(/^FirebaseError:\s*/i, "") || "후기 정보를 불러오지 못했습니다.");
+        if (active) setError(e?.message?.replace(/^FirebaseError:\s*/i, "") || "후기 정보를 불러오지 못했습니다.");
       } finally {
-        setLoading(false);
+        if (active) setLoading(false);
       }
     })();
+    return () => { active = false; };
   }, [router.isReady, router.query.token]);
 
   const toggleTag = (value) => setTags((prev) => prev.includes(value) ? prev.filter((v) => v !== value) : [...prev, value]);
@@ -73,9 +66,9 @@ export default function ReviewPage() {
     if (content.trim().length < 20) return alert("후기를 20자 이상 작성해주세요.");
     setSaving(true);
     try {
-      await ensureAuth();
-      const fn = httpsCallable(getFunctions(undefined, "asia-northeast3"), "submitTwoWeeksReview");
-      await fn({ token, rating, tags, content: content.trim(), publishConsent });
+      if (!access) throw new Error("후기 링크를 다시 열어주세요.");
+      const fn = httpsCallable(access.functions, "submitTwoWeeksReview");
+      await fn({ token: access.token, rating, tags, content: content.trim(), publishConsent });
       setSubmitted(true);
     } catch (e) {
       alert(e?.message?.replace(/^FirebaseError:\s*/i, "") || "후기 저장 중 오류가 발생했습니다.");
@@ -133,7 +126,7 @@ export default function ReviewPage() {
                   <input type="checkbox" checked={publishConsent} onChange={(e) => setPublishConsent(e.target.checked)} className="mt-1 h-4 w-4" />
                   <span>
                     <span className="text-sm font-black">홈페이지·SNS·광고에 익명 후기로 소개해도 괜찮아요. <span className="text-zinc-400">(선택)</span></span>
-                    <span className="mt-1 block break-keep text-xs font-semibold leading-5 text-zinc-500">공개 시 실명·회사명·연락처는 표시하지 않습니다. 현재 표시는 <b>{displayLabel}</b>처럼 회사 유형/직업군과 마스킹된 이름만 사용합니다.</span>
+                    <span className="mt-1 block break-keep text-xs font-semibold leading-5 text-zinc-500">공개 시 실명·회사명·학교명·연락처는 표시하지 않습니다. 현재 표시는 <b>{displayLabel}</b>처럼 회사 유형/직업군과 마스킹된 이름만 사용합니다.</span>
                   </span>
                 </label>
               </section>

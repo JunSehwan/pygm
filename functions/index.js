@@ -149,10 +149,8 @@ exports.sendLms = authenticatedSmsGateway.sendLms;
 
 // 이미 admin.initializeApp() 되어 있으면 중복 호출하지 마세요.
 const PORTONE_API_SECRET = defineSecret("PORTONE_API_SECRET");
-const {
-  isTwoWeeksTestPhone,
-  normalizeTwoWeeksPhone,
-} = require("./twoWeeksTestAuth");
+const { normalizeTwoWeeksPhone } = require("./twoWeeksTestAuth");
+const twoWeeksApplicationSubmission = require("./twoWeeksApplicationSubmission");
 
 exports.verifyIdentityResult = onCall(
   {
@@ -449,58 +447,22 @@ exports.verifyIdentityResult = onCall(
             };
           }
 
-          const identity = extractIdentityInfo(verification);
+          const identityResult = verificationSource === "twoweeks_register"
+            ? verification.verifiedCustomer || { ...verification, requestedCustomer: undefined }
+            : verification;
+          const identity = extractIdentityInfo(identityResult);
 
           if (verificationSource === "twoweeks_register") {
-            const normalizedIdentityPhone = normalizeTwoWeeksPhone(identity.phone || requestedPhone || "");
-            const ciHash = identity.ci
-              ? crypto.createHash("sha256").update(String(identity.ci)).digest("hex")
-              : "";
-
-            if (normalizedIdentityPhone && !isTwoWeeksTestPhone(normalizedIdentityPhone)) {
-              const db = admin.firestore();
-              const phoneChecks = [
-                db.collection("twoweeksApplications")
-                  .where("basic.phoneNormalized", "==", normalizedIdentityPhone)
-                  .limit(1),
-                db.collection("twoweeksApplications")
-                  .where("phoneIdentityVerification.phone", "==", normalizedIdentityPhone)
-                  .limit(1),
-              ];
-
-              for (const query of phoneChecks) {
-                const duplicateSnap = await query.get();
-                if (!duplicateSnap.empty) {
-                  throw new HttpsError(
-                    "already-exists",
-                    "이미 가입된 연락처입니다. 새로 가입하지 말고 기존 신청현황에서 확인해주세요."
-                  );
-                }
-              }
+            identity.phone = normalizeTwoWeeksPhone(identity.phone);
+            if (!identity.phone) {
+              return { verified: false, message: "본인인증 결과에서 휴대전화 번호를 확인하지 못했어요. 다시 인증해주세요." };
             }
-
-            if (ciHash) {
-              const duplicateCiSnap = await admin
-                .firestore()
-                .collection("twoweeksIdentityVerifications")
-                .where("ciHash", "==", ciHash)
-                .limit(10)
-                .get();
-
-              const hasConsumedIdentity = duplicateCiSnap.docs.some((doc) =>
-                Boolean(String(doc.data()?.applicationId || "").trim())
-              );
-
-              if (hasConsumedIdentity) {
-                throw new HttpsError(
-                  "already-exists",
-                  "동일한 본인인증 정보로 등록된 신청이 있습니다. 연락처를 변경한 이력이 있거나 신청현황에서 조회되지 않으면 고객센터에 문의해주세요."
-                );
-              }
+            if (requestedPhone && normalizeTwoWeeksPhone(requestedPhone) !== identity.phone) {
+              return { verified: false, message: "입력한 연락처와 본인인증 결과 연락처가 일치하지 않습니다." };
             }
           }
 
-          if (requestedPhone && identity.phone) {
+          if (verificationSource !== "twoweeks_register" && requestedPhone && identity.phone) {
             const req = onlyDigits(requestedPhone);
             const got = onlyDigits(identity.phone);
 
@@ -522,6 +484,9 @@ exports.verifyIdentityResult = onCall(
             const ciHash = identity.ci
               ? crypto.createHash("sha256").update(String(identity.ci)).digest("hex")
               : "";
+            if (verificationSource === "twoweeks_register") {
+              await twoWeeksApplicationSubmission.assertNoDuplicateApplication({ phone: identity.phone, ciHash });
+            }
 
             await verificationRef.set(
               {
@@ -1096,6 +1061,7 @@ exports.notifyTwoWeeksMutualAccepted = require("./twoWeeksMutualAcceptedNotifica
 // 투윅스 제안 거절 시 상대방 위로/결과 안내 문자
 exports.notifyTwoWeeksProposalDeclined = require("./twoWeeksDeclinedNotification").notifyTwoWeeksProposalDeclined;
 exports.respondTwoWeeksProposal = require("./twoWeeksProposalRespond").respondTwoWeeksProposal;
+exports.submitTwoWeeksSchedule = require("./twoWeeksScheduleSubmission").submitTwoWeeksSchedule;
 exports.notifyTwoWeeksAdminMatchLifecycle = require("./twoWeeksAdminLifecycleNotification").notifyTwoWeeksAdminMatchLifecycle;
 
 // 투윅스 매칭 제안 단계 선명 프로필 조회 및 기존 흐림 스냅샷 갱신
@@ -1110,7 +1076,10 @@ exports.notifyTwoWeeksFeedbackAdmin = require("./twoWeeksFeedbackAdminNotificati
 // 투윅스 약속시간 +5분 상대 미도착 현장 호출 문자
 const twoWeeksMissingArrivalAlert = require("./twoWeeksMissingArrivalAlert");
 exports.sendTwoWeeksMissingArrivalAlert = twoWeeksMissingArrivalAlert.sendTwoWeeksMissingArrivalAlert;
+exports.reportTwoWeeksMeetingIssue = twoWeeksMissingArrivalAlert.reportTwoWeeksMeetingIssue;
+exports.resolveTwoWeeksMeetingSupport = twoWeeksMissingArrivalAlert.resolveTwoWeeksMeetingSupport;
 exports.sendTwoWeeksArrivalConfirmation = twoWeeksMissingArrivalAlert.sendTwoWeeksArrivalConfirmation;
+exports.sendTwoWeeksMeetingQuickMessage = twoWeeksMissingArrivalAlert.sendTwoWeeksMeetingQuickMessage;
 
 // 투윅스 예치금 반환 요청 / 관리자 반환완료 처리
 const twoWeeksDepositRefund = require("./twoWeeksDepositRefund");
@@ -1140,6 +1109,7 @@ exports.getTwoWeeksSanctionHistory = twoWeeksSanctions.getTwoWeeksSanctionHistor
 const twoWeeksWithdrawal = require("./twoWeeksWithdrawal");
 exports.getTwoWeeksWithdrawalPreview = twoWeeksWithdrawal.getTwoWeeksWithdrawalPreview;
 exports.requestTwoWeeksWithdrawal = twoWeeksWithdrawal.requestTwoWeeksWithdrawal;
+exports.manageTwoWeeksAdminWithdrawal = twoWeeksWithdrawal.manageTwoWeeksAdminWithdrawal;
 exports.finalizeScheduledTwoWeeksWithdrawal = twoWeeksWithdrawal.finalizeScheduledTwoWeeksWithdrawal;
 exports.activateReviewedTwoWeeksWithdrawalRefund = twoWeeksWithdrawal.activateReviewedTwoWeeksWithdrawalRefund;
 
@@ -1161,6 +1131,20 @@ exports.sendTwoWeeksSuccessStoryInvitations = twoWeeksMarketingStories.sendTwoWe
 
 // 투윅스 랜딩페이지 최근 활동: 서버에서 개인정보를 제거한 요약만 공개한다.
 exports.getTwoWeeksActivityFeed = require("./twoWeeksActivityFeed").getTwoWeeksActivityFeed;
+exports.getTwoWeeksDateCourseOptions=require("./twoWeeksDateCourses").getTwoWeeksDateCourseOptions;
+exports.controlTwoWeeksProposalDispatch=require("./twoWeeksProposalRecall").controlTwoWeeksProposalDispatch;
+const manners=require("./twoWeeksManners");
+exports.syncTwoWeeksMannerMatch=manners.syncTwoWeeksMannerMatch;
+exports.syncTwoWeeksMannerFeedback=manners.syncTwoWeeksMannerFeedback;
+exports.syncTwoWeeksMannerReport=manners.syncTwoWeeksMannerReport;
+const memberExperience=require("./twoWeeksMemberExperience");
+exports.manageTwoWeeksMemberExperience=memberExperience.manageTwoWeeksMemberExperience;
+exports.cleanupTwoWeeksTrustEvidence=memberExperience.cleanupTwoWeeksTrustEvidence;
+const exitSurvey = require("./twoWeeksExitSurvey");
+exports.recordTwoWeeksExitSurvey=exitSurvey.recordTwoWeeksExitSurvey;
+exports.manageTwoWeeksExitSurvey=exitSurvey.manageTwoWeeksExitSurvey;
+exports.countTwoWeeksMatchingProposal = require("./twoWeeksPublicMatchingMetrics").countTwoWeeksMatchingProposal;
+exports.getTwoWeeksMatchingMetrics = require("./twoWeeksPublicMatchingMetrics").getTwoWeeksMatchingMetrics;
 
 // TwoWeeks dashboard authentication: server-side OTP verification + magic-link validation.
 // Successful verification binds the current Firebase Auth UID to one application with a short-lived server session.
@@ -1175,8 +1159,9 @@ exports.completeTwoWeeksDashboardIdentity = twoWeeksDashboardAuth.completeTwoWee
 exports.syncTwoWeeksMatchParticipants = require("./twoWeeksMatchParticipantSync").syncTwoWeeksMatchParticipants;
 
 // 투윅스 신규 신청 저장: 본인인증 확인 후 공개/비공개 신청문서를 서버에서 원자적으로 생성
-const twoWeeksApplicationSubmission = require("./twoWeeksApplicationSubmission");
 exports.validateTwoWeeksApplicationSubmission = twoWeeksApplicationSubmission.validateTwoWeeksApplicationSubmission;
+exports.authorizeTwoWeeksAdminTestSignup = twoWeeksApplicationSubmission.authorizeTwoWeeksAdminTestSignup;
+exports.resetTwoWeeksTestData = require("./twoWeeksTestDataReset").resetTwoWeeksTestData;
 exports.finalizeTwoWeeksApplicationSubmission = twoWeeksApplicationSubmission.finalizeTwoWeeksApplicationSubmission;
 
 const twoWeeksProfileUpdate = require("./twoWeeksProfileUpdate");
@@ -1208,3 +1193,55 @@ exports.onTwoWeeksMatchReferralMilestone = twoWeeksReferralProgram.onTwoWeeksMat
 
 // MY: End only the authenticated 2WEEKS dashboard OTP session.
 exports.logoutMyTwoWeeksDashboardSession = require("./twoWeeksDashboardSessionLogout").logoutMyTwoWeeksDashboardSession;
+
+// Landing-only anonymous region demand survey; admin read is server-authorized.
+const twRegionDemand = require("./twoWeeksRegionDemand");
+exports.submitTwoWeeksRegionDemand = twRegionDemand.submitTwoWeeksRegionDemand;
+exports.listTwoWeeksRegionDemandAdmin = twRegionDemand.listTwoWeeksRegionDemandAdmin;
+
+// 상호 수락 이후 일정조율 전 보증금 확인 (남성 20,000원 / 여성 기본 면제)
+exports.manageTwoWeeksMeetingDeposit = require("./twoWeeksMeetingDepositGate").manageTwoWeeksMeetingDeposit;
+
+// Admin-only: QA participants' confirmed meeting date/time override for scenario tests.
+exports.setTwoWeeksQaMeetingTime = require("./twoWeeksQaMeetingTime").setTwoWeeksQaMeetingTime;
+
+// Future paid-policy benefits: admin-verified external orders and fee waiver grants.
+// Does not enable the 5,000 KRW fee or change existing deposits.
+exports.manageTwoWeeksBillingBenefit = require('./twoWeeksBillingAdmin').manageTwoWeeksBillingBenefit;
+
+// Admin-only, read-only dry-run. New paid billing remains disabled.
+exports.previewTwoWeeksMeetingBilling = require('./twoWeeksBillingPreview').previewTwoWeeksMeetingBilling;
+
+// Admin-only cancellation decision for future billed-policy matches.
+exports.resolveTwoWeeksCancellationReview = require('./twoWeeksCancellationReview').resolveTwoWeeksCancellationReview;
+
+// Paid-policy no-show reviews are never handled by the legacy client debit.
+exports.resolveTwoWeeksNoShowReview = require('./twoWeeksNoShowReview').resolveTwoWeeksNoShowReview;
+
+// Manual Olive Young 10,000 KRW voucher delivery record; never auto-sends.
+exports.manageTwoWeeksGiftVoucher = require('./twoWeeksGiftVoucher').manageTwoWeeksGiftVoucher;
+
+// Manual resolution of paid meetings with missing/ambiguous feedback.
+exports.resolveTwoWeeksMeetingOutcome = require('./twoWeeksMeetingOutcomeReview').resolveTwoWeeksMeetingOutcome;
+
+// Unused fee refund request and manual bank-refund recording.
+exports.manageTwoWeeksFeeRefund = require('./twoWeeksFeeRefund').manageTwoWeeksFeeRefund;
+
+// Safety and registration privacy endpoints (server-owned writes).
+const companyReview = require('./twoWeeksCompanyAdmin');
+exports.getTwoWeeksCompanyReview = companyReview.getTwoWeeksCompanyReview;
+exports.reviewTwoWeeksCompany = companyReview.reviewTwoWeeksCompany;
+exports.createTwoWeeksSafeMatch = require('./twoWeeksSafeMatch').createTwoWeeksSafeMatch;
+const safetyReports = require('./twoWeeksSafetyReports');
+exports.submitTwoWeeksSafetyReport = safetyReports.submitTwoWeeksSafetyReport;
+exports.listTwoWeeksSafetyReports = safetyReports.listTwoWeeksSafetyReports;
+exports.readTwoWeeksSafetyEvidence = safetyReports.readTwoWeeksSafetyEvidence;
+exports.manageTwoWeeksSafetyReport = safetyReports.manageTwoWeeksSafetyReport;
+exports.cleanupTwoWeeksSafetyData = safetyReports.cleanupTwoWeeksSafetyData;
+const registrationDraft = require('./twoWeeksRegistrationDraft');
+exports.manageTwoWeeksRegistrationDraft = registrationDraft.manageTwoWeeksRegistrationDraft;
+exports.cleanupTwoWeeksRegistrationDrafts = registrationDraft.cleanupTwoWeeksRegistrationDrafts;
+exports.manageTwoWeeksSafetyHold = safetyReports.manageTwoWeeksSafetyHold;
+exports.getTwoWeeksSafetyReportHistory = safetyReports.getTwoWeeksSafetyReportHistory;
+exports.syncTwoWeeksPrivateProfilePreviews = require('./twoWeeksPrivateProfileSync').syncTwoWeeksPrivateProfilePreviews;
+exports.getTwoWeeksPublicPricing = require('./twoWeeksPublicPricing').getTwoWeeksPublicPricing;

@@ -2,7 +2,7 @@
   "name": "functions",
   "description": "Cloud Functions for Firebase",
   "scripts": {
-    "lint": "eslint -c eslintrc.json .",
+    "lint": "ESLINT_USE_FLAT_CONFIG=false eslint --no-eslintrc -c eslintrc.json --ext .js,.cjs,.mjs .",
     "test": "node --test tests/*.test.js",
     "serve": "firebase emulators:start --only functions",
     "shell": "firebase functions:shell",
@@ -11,7 +11,7 @@
     "logs": "firebase functions:log"
   },
   "engines": {
-    "node": "20"
+    "node": "22"
   },
   "main": "index.js",
   "dependencies": {

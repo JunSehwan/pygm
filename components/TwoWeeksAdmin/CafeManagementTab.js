@@ -200,7 +200,7 @@ export default function CafeManagementTab({
         action={
           <div className="flex flex-wrap gap-2">
             <ActionButton disabled={busy} onClick={onSeedDefaultCafes} tone="light">
-              기본 후보 불러오기
+              새 후보 추가 불러오기
             </ActionButton>
             <ActionButton disabled={!cafes.length || busy} onClick={onMarkAllNeedCheck} tone="warn">
               전체 확인 필요 표시

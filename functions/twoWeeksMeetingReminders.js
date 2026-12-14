@@ -32,6 +32,16 @@ function getBasic(application = {}) {
   return application.basic || {};
 }
 
+function isSameMeetingForApplicant(application = {}, matchId = "") {
+  return Boolean(matchId && String(application?.currentProposal?.matchId || "") === matchId);
+}
+
+function isReservedQaApplicant(application = {}) {
+  const phone = getApplicationPhone(application);
+  return /^0100000000[1-9]$/.test(phone) &&
+    (application.testMode === true || application.phoneIdentityVerification?.provider === "TEST_OTP");
+}
+
 function getApplicationPhone(application = {}) {
   const basic = getBasic(application);
   return onlyDigits(basic.phoneNormalized || basic.phone || application.phone || "");
@@ -161,9 +171,7 @@ function formatMeetingEndTime(finalMeeting = {}) {
 function isFeedbackRequestAlreadyHandled(match = {}) {
   const reminders = match.reminders || {};
   const deliveryResults = match.feedbackRequestSms?.results || {};
-  const allDeliveriesSent =
-    String(deliveryResults?.male?.status || "") === "sent" &&
-    String(deliveryResults?.female?.status || "") === "sent";
+  const allDeliveriesSent = isPairDeliveryComplete(deliveryResults);
   const retryExhausted = Number(match.feedbackRequestSms?.attemptCount || 0) >= 3;
 
   // feedbackStatus="waiting"만으로는 실제 피드백 안내가 발송됐다고 보면 안 됩니다.
@@ -239,14 +247,20 @@ function buildReminderMessage({ application, finalMeeting, type, counterpartNote
 
   const guideLines =
     type === "dayBefore"
-      ? ["내일 약속 시간에 맞춰 방문해주세요."]
+      ? [
+          "내일 약속 시간에 맞춰 안내된 카페로 방문해주세요. 별도의 좌석 예약이 보장되는 것은 아닙니다.",
+          "도착 후 상대방이 쉽게 찾도록 '만남 전 한마디'에 복장이나 기다리는 위치를 남겨주세요.",
+        ]
       : type === "meetingStart"
       ? [
           "카페에 도착하면 신청현황의 일정조율에서 현장사진을 올리고 도착 확인을 완료해주세요.",
           "현장사진은 서로의 자리를 찾는 데 활용됩니다.",
           "아직 '만남 전 한마디'를 남기지 않았다면 복장이나 기다리는 위치를 짧게 남겨주세요.",
         ]
-      : ["약속 2시간 전입니다. 여유 있게 이동해주세요."];
+      : [
+          "약속 2시간 전입니다. 지도와 카페명을 다시 확인하고 여유 있게 이동해주세요.",
+          "카페에 도착하면 현장사진과 도착 확인을 완료하고, 기다리는 위치를 남겨주세요.",
+        ];
 
   return [
     `[투윅스] ${title}`,
@@ -286,63 +300,120 @@ function buildFeedbackMessage({ application, finalMeeting, feedbackUrl }) {
     .join("\n");
 }
 
+async function openFeedbackAccess(db, matchId, viewerApplicationId = "") {
+  const matchRef = db.collection("twoweeksMatches").doc(matchId);
+  const privateRef = db.collection("twoweeksFeedbackPrivate").doc(matchId);
+  return db.runTransaction(async (tx) => {
+    const [matchSnap, privateSnap] = await Promise.all([tx.get(matchRef), tx.get(privateRef)]);
+    if (!matchSnap.exists) throw new HttpsError("not-found", "만남 정보를 찾을 수 없습니다.");
+    const match = { ...matchSnap.data(), id: matchSnap.id };
+    const ids = [match.maleApplicationId, match.femaleApplicationId];
+    if (!ids[0] || !ids[1] || ids[0] === ids[1] || (viewerApplicationId && !ids.includes(viewerApplicationId))) {
+      throw new HttpsError("permission-denied", "해당 만남의 참여자가 아닙니다.");
+    }
+    if (!["confirmed", "completed"].includes(match.status)) {
+      throw new HttpsError("failed-precondition", "확정된 만남에서 피드백을 열 수 있습니다.");
+    }
+    const finalMeeting = getFinalMeeting(match);
+    const feedbackDueMs = getPostMeetingFeedbackMs(finalMeeting);
+    if (!feedbackDueMs || Date.now() < feedbackDueMs) {
+      throw new HttpsError("failed-precondition", "피드백은 안내된 60분 만남이 지난 뒤 작성할 수 있습니다.");
+    }
+
+    const refs = ids.map((id) => db.collection("twoweeksApplications").doc(id));
+    const snaps = await Promise.all(refs.map((ref) => tx.get(ref)));
+    if (snaps.some((snap) => !snap.exists)) throw new HttpsError("not-found", "만남 참여 정보를 찾을 수 없습니다.");
+    const apps = snaps.map((snap) => ({ ...snap.data(), id: snap.id }));
+    const stored = privateSnap.data() || {};
+    const existingTokens = stored.feedbackTokens || match.feedbackTokens || {};
+    const initialized = Boolean(match.postMeeting?.feedbackRequestedAtClient && ids.every((id) => existingTokens[id]?.token));
+    const active = apps.every((app) => isSameMeetingForApplicant(app, matchId));
+    const closed = ["partial", "completed", "issue_reported", "reviewed", "timeout_processed"].includes(match.feedbackStatus);
+
+    if (!viewerApplicationId && (!active || closed)) return null;
+    if (!initialized && (!active || closed)) {
+      throw new HttpsError("failed-precondition", "현재 진행 중인 만남의 피드백을 확인해주세요.");
+    }
+
+    const nowClient = new Date().toISOString();
+    const estimatedEndAtClient = new Date(feedbackDueMs).toISOString();
+    const feedbackDueAtClient = new Date(feedbackDueMs).toISOString();
+    const requestedAt = match.postMeeting?.feedbackRequestedAtClient;
+    const feedbackRequestedAtClient = Number.isFinite(Date.parse(requestedAt)) ? requestedAt : nowClient;
+    const feedbackDeadlineAtClient = match.postMeeting?.feedbackDeadlineAtClient ||
+      new Date(Date.parse(feedbackRequestedAtClient) + FEEDBACK_SUBMISSION_WINDOW_MS).toISOString();
+
+    const feedbackTokens = Object.fromEntries(ids.map((id, index) => {
+      const current = existingTokens[id] || {};
+      return [id, {
+        ...current, token: current.token || makeToken(),
+        applicationId: id, counterpartApplicationId: ids[1 - index], matchId,
+        createdAtClient: current.createdAtClient || nowClient,
+      }];
+    }));
+
+    // Both the scheduled SMS and the dashboard create links through this transaction.
+    // Older tokens may still need lookup records, even when feedback is closed.
+    if (!initialized || !privateSnap.exists || match.feedbackTokens) {
+      for (const entry of Object.values(feedbackTokens)) writeFeedbackAccessLookup(tx, db, entry);
+      const field = admin.firestore.FieldValue;
+      tx.set(privateRef, {
+        matchId, participantApplicationIds: ids, feedbackTokens,
+        feedbacks: stored.feedbacks || match.feedbacks || {},
+        updatedAt: field.serverTimestamp(), updatedAtClient: nowClient,
+      }, { merge: true });
+      if (!initialized) {
+        const feedbackStatus = match.feedbackStatus || "waiting";
+        tx.set(matchRef, {
+          status: "completed", meetingStatus: "feedback_requested", meetingLifecycleStatus: "feedback_requested",
+          feedbackTokens: field.delete(), feedbackStatus,
+          postMeeting: {
+            estimatedEndAtClient, feedbackDueAtClient, feedbackDeadlineAtClient, feedbackRequestedAtClient,
+            feedbackRequestedAt: match.postMeeting?.feedbackRequestedAt || field.serverTimestamp(),
+            ...(viewerApplicationId ? {
+              dashboardFallbackOpenedAt: field.serverTimestamp(), dashboardFallbackOpenedAtClient: nowClient,
+            } : {}),
+          },
+          updatedAt: field.serverTimestamp(),
+        }, { merge: true });
+        for (const ref of refs) tx.update(ref, {
+          matchingStatus: "completed", meetingStatus: "feedback_requested", lastCompletedMatchId: matchId,
+          lastCompletedAt: field.serverTimestamp(), lastCompletedAtClient: nowClient,
+          "schedule.status": "completed", "schedule.feedbackStatus": feedbackStatus,
+          "schedule.feedbackRequestedAt": field.serverTimestamp(),
+          "schedule.feedbackRequestedAtClient": feedbackRequestedAtClient,
+          "schedule.feedbackDeadlineAtClient": feedbackDeadlineAtClient,
+          updatedAt: field.serverTimestamp(),
+        });
+      } else if (match.feedbackTokens) {
+        tx.update(matchRef, { feedbackTokens: field.delete() });
+      }
+    }
+
+    return { apps, match, finalMeeting, feedbackTokens, nowClient, estimatedEndAtClient, feedbackDueAtClient, feedbackDeadlineAtClient };
+  });
+}
+
 async function sendFeedbackRequestToPair({ match }) {
   const db = admin.firestore();
-  const finalMeeting = getFinalMeeting(match);
-  const maleSnap = await db.collection("twoweeksApplications").doc(match.maleApplicationId).get();
-  const femaleSnap = await db.collection("twoweeksApplications").doc(match.femaleApplicationId).get();
+  const access = await openFeedbackAccess(db, match.id);
+  if (!access) return { status: "skipped", reason: "FEEDBACK_CLOSED_OR_MATCH_CHANGED" };
+  const { apps: [male, female], finalMeeting, feedbackTokens, nowClient, estimatedEndAtClient,
+    feedbackDueAtClient, feedbackDeadlineAtClient } = access;
+  const maleToken = feedbackTokens[male.id].token;
+  const femaleToken = feedbackTokens[female.id].token;
+  const matchRef = db.collection("twoweeksMatches").doc(match.id);
 
-  if (!maleSnap.exists || !femaleSnap.exists) {
-    return {
-      status: "skipped",
-      reason: "APPLICATION_NOT_FOUND",
-    };
-  }
-
-  const male = { id: maleSnap.id, ...maleSnap.data() };
-  const female = { id: femaleSnap.id, ...femaleSnap.data() };
-  const privateFeedback = await getTwoWeeksFeedbackPrivateData(db, match.id, match);
-  const existingTokens = privateFeedback.feedbackTokens || {};
-  const nowClient = new Date().toISOString();
-  const meetingMs = getMeetingStartMs(finalMeeting);
-  const estimatedEndAtClient = meetingMs ? new Date(meetingMs + MEETING_DURATION_MS).toISOString() : "";
-  const feedbackDueAtClient = meetingMs ? new Date(meetingMs + FEEDBACK_REQUEST_AFTER_START_MS).toISOString() : "";
-  const feedbackDeadlineAtClient = new Date(Date.parse(nowClient) + FEEDBACK_SUBMISSION_WINDOW_MS).toISOString();
-
-  const maleToken = existingTokens?.[male.id]?.token || makeToken();
-  const femaleToken = existingTokens?.[female.id]?.token || makeToken();
-
-  const feedbackTokens = {
-    [male.id]: {
-      ...(existingTokens?.[male.id] || {}),
-      token: maleToken,
-      applicationId: male.id,
-      counterpartApplicationId: female.id,
-      matchId: match.id,
-      createdAtClient: existingTokens?.[male.id]?.createdAtClient || nowClient,
-      requestSentAtClient: nowClient,
-    },
-    [female.id]: {
-      ...(existingTokens?.[female.id] || {}),
-      token: femaleToken,
-      applicationId: female.id,
-      counterpartApplicationId: male.id,
-      matchId: match.id,
-      createdAtClient: existingTokens?.[female.id]?.createdAtClient || nowClient,
-      requestSentAtClient: nowClient,
-    },
-  };
-
-  const previousResults = match.feedbackRequestSms?.results || {};
+  const previousResults = access.match.feedbackRequestSms?.results || {};
   const sendUnlessAlreadySent = async (side, options) => {
-    if (String(previousResults?.[side]?.status || "") === "sent") {
+    if (["sent", "test_skipped"].includes(String(previousResults?.[side]?.status || ""))) {
       return previousResults[side];
     }
     return sendLmsDirect(options);
   };
 
   const results = {
-    male: await sendUnlessAlreadySent("male", {
+    male: isReservedQaApplicant(male) ? { status: "test_skipped", reason: "RESERVED_QA_NUMBER" } : await sendUnlessAlreadySent("male", {
       to: getApplicationPhone(male),
       subject: "투윅스 만남 마무리 안내",
       message: buildFeedbackMessage({
@@ -351,7 +422,7 @@ async function sendFeedbackRequestToPair({ match }) {
         feedbackUrl: getFeedbackUrl(maleToken),
       }),
     }),
-    female: await sendUnlessAlreadySent("female", {
+    female: isReservedQaApplicant(female) ? { status: "test_skipped", reason: "RESERVED_QA_NUMBER" } : await sendUnlessAlreadySent("female", {
       to: getApplicationPhone(female),
       subject: "투윅스 만남 마무리 안내",
       message: buildFeedbackMessage({
@@ -362,85 +433,7 @@ async function sendFeedbackRequestToPair({ match }) {
     }),
   };
 
-  const batch = db.batch();
-  const matchRef = db.collection("twoweeksMatches").doc(match.id);
-  const feedbackPrivateRef = db.collection("twoweeksFeedbackPrivate").doc(match.id);
-
-  writeFeedbackAccessLookup(batch, db, {
-    token: maleToken,
-    matchId: match.id,
-    applicationId: male.id,
-    counterpartApplicationId: female.id,
-    createdAtClient: feedbackTokens[male.id]?.createdAtClient || nowClient,
-  });
-  writeFeedbackAccessLookup(batch, db, {
-    token: femaleToken,
-    matchId: match.id,
-    applicationId: female.id,
-    counterpartApplicationId: male.id,
-    createdAtClient: feedbackTokens[female.id]?.createdAtClient || nowClient,
-  });
-
-  batch.set(
-    feedbackPrivateRef,
-    {
-      matchId: match.id,
-      participantApplicationIds: [male.id, female.id],
-      feedbackTokens,
-      feedbacks: privateFeedback.feedbacks || {},
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-      updatedAtClient: nowClient,
-    },
-    { merge: true }
-  );
-
-  batch.set(
-    matchRef,
-    {
-      status: "completed",
-      meetingStatus: "feedback_requested",
-      meetingLifecycleStatus: "feedback_requested",
-      feedbackTokens: admin.firestore.FieldValue.delete(),
-      feedbackStatus: match.feedbackStatus || "waiting",
-      feedbackRequestSms: {
-        results,
-        sentAtClient: nowClient,
-      },
-      postMeeting: {
-        estimatedEndAtClient,
-        feedbackDueAtClient,
-        feedbackDeadlineAtClient,
-        feedbackRequestedAt: admin.firestore.FieldValue.serverTimestamp(),
-        feedbackRequestedAtClient: nowClient,
-      },
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-    },
-    { merge: true }
-  );
-
-  [male, female].forEach((application) => {
-    batch.set(
-      db.collection("twoweeksApplications").doc(application.id),
-      {
-        matchingStatus: "completed",
-        meetingStatus: "feedback_requested",
-        lastCompletedMatchId: match.id,
-        lastCompletedAt: admin.firestore.FieldValue.serverTimestamp(),
-        lastCompletedAtClient: nowClient,
-        "schedule.status": "completed",
-        "schedule.feedbackStatus": "waiting",
-        "schedule.feedbackRequestedAt": admin.firestore.FieldValue.serverTimestamp(),
-        "schedule.feedbackRequestedAtClient": nowClient,
-        "schedule.feedbackDeadlineAtClient": feedbackDeadlineAtClient,
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-      },
-      { merge: true }
-    );
-  });
-
-  await batch.commit();
-
-  const failedDeliveries = Object.entries(results).filter(([, result]) => String(result?.status || "") !== "sent");
+  const failedDeliveries = Object.entries(results).filter(([, result]) => !["sent", "test_skipped"].includes(String(result?.status || "")));
   if (failedDeliveries.length) {
     const adminResult = await sendTwoWeeksAdminSms({
       subject: "투윅스 피드백 안내 확인 필요",
@@ -486,8 +479,15 @@ async function markPastMeetingWithoutFeedbackRequest({ match }) {
   const estimatedEndAtClient = meetingMs ? new Date(meetingMs + MEETING_DURATION_MS).toISOString() : "";
   const feedbackDueAtClient = meetingMs ? new Date(meetingMs + FEEDBACK_REQUEST_AFTER_START_MS).toISOString() : "";
 
-  const batch = db.batch();
   const matchRef = db.collection("twoweeksMatches").doc(match.id);
+  await db.runTransaction(async (batch) => {
+    const applicationIds = [match.maleApplicationId, match.femaleApplicationId].filter(Boolean);
+    const applicationRefs = applicationIds.map((id) => db.collection("twoweeksApplications").doc(id));
+    const snaps = await Promise.all([batch.get(matchRef), ...applicationRefs.map((ref) => batch.get(ref))]);
+    const current = snaps[0].data();
+    if (!current || current.status !== "confirmed" ||
+        !isFeedbackRequestAlreadyHandled(current) ||
+        snaps.slice(1).some((snap) => !snap.exists || !isSameMeetingForApplicant(snap.data(), match.id))) return;
 
   batch.set(
     matchRef,
@@ -495,7 +495,7 @@ async function markPastMeetingWithoutFeedbackRequest({ match }) {
       status: "completed",
       meetingStatus: "feedback_requested",
       meetingLifecycleStatus: "feedback_requested",
-      feedbackStatus: match.feedbackStatus || "waiting",
+      feedbackStatus: current.feedbackStatus || "waiting",
       postMeeting: {
         estimatedEndAtClient,
         feedbackDueAtClient,
@@ -508,9 +508,10 @@ async function markPastMeetingWithoutFeedbackRequest({ match }) {
     { merge: true }
   );
 
-  [match.maleApplicationId, match.femaleApplicationId].filter(Boolean).forEach((applicationId) => {
-    batch.set(
-      db.collection("twoweeksApplications").doc(applicationId),
+  applicationRefs.forEach((ref, index) => {
+    if (!snaps[index + 1].exists || !isSameMeetingForApplicant(snaps[index + 1].data(), match.id)) return;
+    batch.update(
+      ref,
       {
         matchingStatus: "completed",
         meetingStatus: "feedback_requested",
@@ -518,14 +519,13 @@ async function markPastMeetingWithoutFeedbackRequest({ match }) {
         lastCompletedAt: admin.firestore.FieldValue.serverTimestamp(),
         lastCompletedAtClient: nowClient,
         "schedule.status": "completed",
-        "schedule.feedbackStatus": match.feedbackStatus || "waiting",
+        "schedule.feedbackStatus": current.feedbackStatus || "waiting",
         updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-      },
-      { merge: true }
+      }
     );
   });
 
-  await batch.commit();
+  });
 
   return {
     status: "marked_completed",
@@ -712,8 +712,8 @@ async function completeScheduledNotification({ claim, results, sent }) {
 
 function isPairDeliveryComplete(results = {}) {
   return (
-    String(results?.male?.status || "") === "sent" &&
-    String(results?.female?.status || "") === "sent"
+    ["sent", "test_skipped"].includes(String(results?.male?.status || "")) &&
+    ["sent", "test_skipped"].includes(String(results?.female?.status || ""))
   );
 }
 
@@ -732,6 +732,9 @@ async function sendReminderToPair({ match, type, previousResults = {} }) {
 
   const male = { id: maleSnap.id, ...maleSnap.data() };
   const female = { id: femaleSnap.id, ...femaleSnap.data() };
+  if (![male, female].every((app) => isSameMeetingForApplicant(app, match.id))) {
+    return { status: "skipped", reason: "PARTICIPANT_HAS_ANOTHER_CURRENT_MATCH" };
+  }
   const notes = match.preMeetingNotes || {};
   const subject =
     type === "dayBefore"
@@ -742,9 +745,9 @@ async function sendReminderToPair({ match, type, previousResults = {} }) {
 
   const results = {
     male:
-      String(previousResults?.male?.status || "") === "sent"
+      ["sent", "test_skipped"].includes(String(previousResults?.male?.status || ""))
         ? previousResults.male
-        : await sendLmsDirect({
+        : isReservedQaApplicant(male) ? { status: "test_skipped", reason: "RESERVED_QA_NUMBER" } : await sendLmsDirect({
             to: getApplicationPhone(male),
             subject,
             message: buildReminderMessage({
@@ -755,9 +758,9 @@ async function sendReminderToPair({ match, type, previousResults = {} }) {
             }),
           }),
     female:
-      String(previousResults?.female?.status || "") === "sent"
+      ["sent", "test_skipped"].includes(String(previousResults?.female?.status || ""))
         ? previousResults.female
-        : await sendLmsDirect({
+        : isReservedQaApplicant(female) ? { status: "test_skipped", reason: "RESERVED_QA_NUMBER" } : await sendLmsDirect({
             to: getApplicationPhone(female),
             subject,
             message: buildReminderMessage({
@@ -876,6 +879,10 @@ async function runFeedbackRequestJob({ db, match }) {
 
   try {
     const result = await sendFeedbackRequestToPair({ match });
+    if (result?.status === "skipped") {
+      await completeScheduledNotification({ claim, results: { status: "skipped", reason: result.reason }, sent: false });
+      return result;
+    }
     const results = result?.results || {};
     const sent = isPairDeliveryComplete(results);
 
@@ -962,134 +969,11 @@ const ensureTwoWeeksFeedbackAccess = onCall(
       throw new HttpsError("invalid-argument", "피드백 확인 정보가 필요합니다.");
     }
 
-    await assertApplicationOwner(request, viewerApplicationId, { allowAdmin: false });
+    await assertApplicationOwner(request, viewerApplicationId, { allowAdmin: false, allowQaAdmin: true });
 
-    const db = admin.firestore();
-    const [viewerSnap, matchSnap] = await Promise.all([
-      db.collection("twoweeksApplications").doc(viewerApplicationId).get(),
-      db.collection("twoweeksMatches").doc(matchId).get(),
-    ]);
-
-    if (!viewerSnap.exists || !matchSnap.exists) {
-      throw new HttpsError("not-found", "만남 정보를 찾을 수 없습니다.");
-    }
-
-    const viewer = { id: viewerSnap.id, ...viewerSnap.data() };
-    const match = { id: matchSnap.id, ...matchSnap.data() };
-
-    const participantIds = [match.maleApplicationId, match.femaleApplicationId].filter(Boolean);
-    if (participantIds.length !== 2 || !participantIds.includes(viewerApplicationId)) {
-      throw new HttpsError("permission-denied", "해당 만남의 참여자가 아닙니다.");
-    }
-
-    const finalMeeting = getFinalMeeting(match);
-    const meetingMs = getMeetingStartMs(finalMeeting);
-    const feedbackDueMs = getPostMeetingFeedbackMs(finalMeeting);
-
-    if (!meetingMs || !feedbackDueMs) {
-      throw new HttpsError("failed-precondition", "확정된 만남 시간을 확인할 수 없습니다.");
-    }
-
-    if (Date.now() < feedbackDueMs) {
-      throw new HttpsError("failed-precondition", "피드백은 안내된 60분 만남이 지난 뒤 작성할 수 있습니다.");
-    }
-
-    const nowClient = new Date().toISOString();
-    const privateFeedback = await getTwoWeeksFeedbackPrivateData(db, matchId, match);
-    const existingTokens = privateFeedback.feedbackTokens || {};
-    const feedbackTokens = {};
-
-    participantIds.forEach((applicationId) => {
-      const current = existingTokens?.[applicationId] || {};
-      feedbackTokens[applicationId] = {
-        ...current,
-        token: current.token || makeToken(),
-        applicationId,
-        counterpartApplicationId: participantIds.find((id) => id !== applicationId) || "",
-        matchId,
-        createdAtClient: current.createdAtClient || nowClient,
-      };
-    });
-
-    const batch = db.batch();
-    participantIds.forEach((applicationId) => {
-      const entry = feedbackTokens[applicationId] || {};
-      writeFeedbackAccessLookup(batch, db, {
-        token: entry.token,
-        matchId,
-        applicationId,
-        counterpartApplicationId: entry.counterpartApplicationId || "",
-        createdAtClient: entry.createdAtClient || nowClient,
-      });
-    });
-
-    const estimatedEndAtClient = new Date(meetingMs + MEETING_DURATION_MS).toISOString();
-    const feedbackDueAtClient = new Date(feedbackDueMs).toISOString();
-    const feedbackRequestedAtClient = match.postMeeting?.feedbackRequestedAtClient || nowClient;
-    const feedbackDeadlineAtClient =
-      match.postMeeting?.feedbackDeadlineAtClient ||
-      new Date(Date.parse(feedbackRequestedAtClient) + FEEDBACK_SUBMISSION_WINDOW_MS).toISOString();
-
-    batch.set(
-      db.collection("twoweeksFeedbackPrivate").doc(matchId),
-      {
-        matchId,
-        participantApplicationIds: participantIds,
-        feedbackTokens,
-        feedbacks: privateFeedback.feedbacks || {},
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-        updatedAtClient: nowClient,
-      },
-      { merge: true }
-    );
-
-    batch.set(
-      matchSnap.ref,
-      {
-        status: "completed",
-        meetingStatus: "feedback_requested",
-        meetingLifecycleStatus: "feedback_requested",
-        feedbackTokens: admin.firestore.FieldValue.delete(),
-        feedbackStatus: match.feedbackStatus || "waiting",
-        postMeeting: {
-          ...(match.postMeeting || {}),
-          estimatedEndAtClient,
-          feedbackDueAtClient,
-          feedbackRequestedAt:
-            match.postMeeting?.feedbackRequestedAt || admin.firestore.FieldValue.serverTimestamp(),
-          feedbackRequestedAtClient,
-          feedbackDeadlineAtClient,
-          dashboardFallbackOpenedAt: admin.firestore.FieldValue.serverTimestamp(),
-          dashboardFallbackOpenedAtClient: nowClient,
-        },
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-      },
-      { merge: true }
-    );
-
-    participantIds.forEach((applicationId) => {
-      batch.set(
-        db.collection("twoweeksApplications").doc(applicationId),
-        {
-          matchingStatus: "completed",
-          meetingStatus: "feedback_requested",
-          lastCompletedMatchId: matchId,
-          "schedule.status": "completed",
-          "schedule.feedbackStatus": match.feedbackStatus || "waiting",
-          "schedule.feedbackRequestedAtClient": feedbackRequestedAtClient,
-          "schedule.feedbackDeadlineAtClient": feedbackDeadlineAtClient,
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-        },
-        { merge: true }
-      );
-    });
-
-    await batch.commit();
-
-    const viewerToken = feedbackTokens?.[viewerApplicationId]?.token || "";
-    if (!viewerToken) {
-      throw new HttpsError("internal", "피드백 링크를 만들지 못했습니다.");
-    }
+    const { feedbackTokens, feedbackDueAtClient, feedbackDeadlineAtClient } =
+      await openFeedbackAccess(admin.firestore(), matchId, viewerApplicationId);
+    const viewerToken = feedbackTokens[viewerApplicationId].token;
 
     return {
       ok: true,
@@ -1169,7 +1053,7 @@ const resolveTwoWeeksFeedbackAccess = onCall(
       throw new HttpsError("not-found", "만료되었거나 올바르지 않은 피드백 링크입니다.");
     }
 
-    await assertApplicationOwner(request, access.applicationId, { allowAdmin: false });
+    await assertApplicationOwner(request, access.applicationId, { allowAdmin: false, allowQaAdmin: true });
 
     const [matchSnap, applicationSnap, privateSnap] = await Promise.all([
       db.collection("twoweeksMatches").doc(access.matchId).get(),
@@ -1355,3 +1239,5 @@ exports.sendTwoWeeksMeetingReminders = onSchedule(
     });
   }
 );
+
+exports.__test = { isSameMeetingForApplicant, isReservedQaApplicant, buildReminderMessage };

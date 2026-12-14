@@ -35,6 +35,6 @@ test("확정 상태라도 잔액이 기준보다 부족하면 매칭 대상이 �
 
 test("면제 표시 없이 0원이 들어간 레거시 오류값은 기본 예치금으로 보호한다", () => {
   const deposit = { status: "pending", requiredBalance: 0, amount: 0, balance: 0 };
-  assert.equal(getRequiredBalance(deposit), 30000);
+  assert.equal(getRequiredBalance(deposit), 20000);
   assert.equal(isParticipationEligible(deposit), false);
 });

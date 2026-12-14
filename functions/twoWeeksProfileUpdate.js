@@ -1,3 +1,4 @@
+const {redactText} = require("./twoWeeksPublicProfilePolicy");
 const { onCall, HttpsError } = require("firebase-functions/v2/https");
 const admin = require("firebase-admin");
 const { assertApplicationOwner } = require("./twoWeeksCallerAuth");
@@ -23,19 +24,19 @@ const ENUMS = {
   religion: new Set(["none", "christian", "catholic", "buddhist", "other"]),
   religionPreference: new Set(["same_only", "respect_any", "no_matter", "low_activity"]),
   smoking: new Set(["non_smoker", "e_cigarette", "occasional", "smoker"]),
-  smokingPreference: new Set(["no_matter", "e_cigarette_ok", "non_smoker_only"]),
+  smokingPreference: new Set(["no_matter", "e_cigarette_ok", "respect_smoking", "non_smoker_only"]),
   drinkingFrequency: new Set(["rarely", "monthly_1_2", "weekly_1_2", "weekly_3_plus"]),
 };
 const EDUCATION_LEVELS = new Set(["", "고등학교 졸업", "전문대 졸업", "4년제 대학 졸업", "대학원 재학·졸업", "기타"]);
 const MBTI_VALUES = new Set(["", "모름", ...["I","E"].flatMap(a => ["N","S"].flatMap(b => ["T","F"].flatMap(c => ["J","P"].map(d => a+b+c+d))))]);
-const DRINKING_PREFERENCES = new Set(["", "no_matter", "moderate_ok", "rarely_only"]);
+const DRINKING_PREFERENCES = new Set(["", "no_matter", "moderate_ok", "respect_drinking", "rarely_only"]);
 const STYLE_VALUES = new Set(["대화가 잘 통하는", "자기관리하는", "자기 일을 좋아하는", "가까운 곳에 사는", "진지하게 다가오는", "밝고 유쾌한", "차분한", "배려하는", "활동적인"]);
 const INTEREST_VALUES = new Set([
   "헬스", "러닝", "요가·필라테스", "수영", "등산", "자전거", "테니스", "배드민턴", "골프", "축구", "야구", "클라이밍",
   "국내여행", "해외여행", "캠핑", "차박", "드라이브", "산책", "트레킹", "바다", "사진 촬영", "피크닉",
   "영화·드라마", "뮤지컬", "연극", "콘서트", "전시·미술관", "독서", "웹툰", "애니메이션", "게임", "보드게임", "악기 연주", "노래·음악",
   "맛집 탐방", "카페", "요리", "베이킹", "와인", "커피", "디저트", "인테리어", "쇼핑", "패션", "홈카페",
-  "자기계발", "외국어", "재테크", "봉사활동", "반려동물", "식물 키우기", "명상", "글쓰기", "새로운 경험"
+  "자기계발", "외국어", "재테크", "봉사활동", "반려동물", "식물 키우기", "명상", "글쓰기", "새로운 경험", "독서모임", "소모임", "심리·상담", "러닝크루", "댄스", "원데이클래스", "공연 관람", "전시투어", "와인클래스", "보드게임 모임", "봉사모임", "쿠킹클래스", "플리마켓", "공방 체험", "베이커리 투어"
 ]);
 const PREFERRED_JOB_CATEGORIES = JOB_CATEGORIES;
 function optionalList(values, allowed, max, label, existing = []) {
@@ -70,6 +71,11 @@ function requireEnum(value, allowed, label) {
   const result = clean(value, 60);
   if (!allowed.has(result)) throw new HttpsError("invalid-argument", `${label}을 다시 선택해주세요.`);
   return result;
+}
+
+function optionalEnum(value, allowed, label) {
+  const result = clean(value, 60);
+  return result ? requireEnum(result, allowed, label) : "";
 }
 
 function photoList(identity = {}) {
@@ -158,8 +164,8 @@ function changedFields(application, next) {
     profilePhotos: [photoList(identity).map(storagePath), next.photos.map(storagePath)],
     marriagePlan: [preferences.marriagePlan, next.marriagePlan],
     childrenPlan: [preferences.childrenPlan, next.childrenPlan],
-    religion: [preferences.religion, next.religion],
-    religionPreference: [preferences.religionPreference, next.religionPreference],
+    religion: [preferences.religion || "", next.religion || ""],
+    religionPreference: [preferences.religionPreference || "", next.religionPreference || ""],
     smoking: [preferences.smoking, next.smoking],
     smokingPreference: [preferences.smokingPreference, next.smokingPreference],
     drinkingFrequency: [preferences.drinkingFrequency, next.drinkingFrequency],
@@ -249,10 +255,12 @@ const updateTwoWeeksProfile = onCall({ region: REGION }, async (request) => {
     photos,
     marriagePlan: requireEnum(form.marriagePlan, ENUMS.marriagePlan, "결혼 의향"),
     childrenPlan: requireEnum(form.childrenPlan, ENUMS.childrenPlan, "자녀 계획"),
-    religion: requireEnum(form.religion, ENUMS.religion, "종교"),
-    religionPreference: requireEnum(form.religionPreference, ENUMS.religionPreference, "종교 선호"),
+    religion: application?.consents?.religionSensitive === true
+      ? optionalEnum(form.religion, ENUMS.religion, "종교") : (application?.matchingPreferences?.religion || ""),
+    religionPreference: application?.consents?.religionSensitive === true
+      ? optionalEnum(form.religionPreference, ENUMS.religionPreference, "종교 선호") : (application?.matchingPreferences?.religionPreference || ""),
     smoking: requireEnum(form.smoking, ENUMS.smoking, "흡연 여부"),
-    smokingPreference: requireEnum(form.smokingPreference, ENUMS.smokingPreference, "흡연 선호"),
+    smokingPreference: optionalEnum(form.smokingPreference, ENUMS.smokingPreference, "흡연 선호"),
     drinkingFrequency: requireEnum(form.drinkingFrequency, ENUMS.drinkingFrequency, "음주 빈도"),
     educationLevel: requireEnum(form.educationLevel || "", EDUCATION_LEVELS, "학력"),
     schoolName: clean(form.schoolName, 80),
@@ -264,6 +272,9 @@ const updateTwoWeeksProfile = onCall({ region: REGION }, async (request) => {
     additionalPreference: clean(form.additionalPreference, 300),
     preferredAgeRange: null,
   };
+  if ([next.introduction,next.nickname].some(text => redactText(text,[{identity:{organizationName:next.organizationName,schoolName:next.schoolName}}]) !== String(text || ""))) {
+    throw new HttpsError("invalid-argument","닉네임·자기소개에서 회사·학교명과 연락처를 삭제해주세요.");
+  }
   if (next.educationLevel && !next.schoolName) throw new HttpsError("invalid-argument", "학교명을 입력해주세요.");
   if (form.preferredAgeMin || form.preferredAgeMax) {
     const min = Number(form.preferredAgeMin), max = Number(form.preferredAgeMax);
@@ -283,6 +294,7 @@ const updateTwoWeeksProfile = onCall({ region: REGION }, async (request) => {
     "identity.jobCategory": next.jobCategory,
     "identity.companyScale": next.companyScale,
     "identity.organizationName": next.organizationName,
+    ...(changes.includes("organizationName") ? {companyMatching:{status:"pending",inputKey:require("./twoWeeksCompanyPolicy").normalizeCompanyName(next.organizationName)}} : {}),
     "identity.educationLevel": next.educationLevel,
     "identity.schoolName": next.schoolName,
     "profileTraits.mbti": next.mbti,
@@ -296,8 +308,6 @@ const updateTwoWeeksProfile = onCall({ region: REGION }, async (request) => {
     "identity.additionalPhotos": photos.slice(1),
     "matchingPreferences.marriagePlan": next.marriagePlan,
     "matchingPreferences.childrenPlan": next.childrenPlan,
-    "matchingPreferences.religion": next.religion,
-    "matchingPreferences.religionPreference": next.religionPreference,
     "matchingPreferences.smoking": next.smoking,
     "matchingPreferences.smokingPreference": next.smokingPreference,
     "matchingPreferences.drinkingFrequency": next.drinkingFrequency,
@@ -311,6 +321,11 @@ const updateTwoWeeksProfile = onCall({ region: REGION }, async (request) => {
     "profileEdit.reviewRequiredFields": sensitive,
     updatedAt: admin.firestore.FieldValue.serverTimestamp(),
   };
+  if (application?.consents?.religionSensitive === true) {
+    update["matchingPreferences.religion"] = next.religion;
+    update["matchingPreferences.religionPreference"] = next.religionPreference;
+  }
+  if (sensitive.some(k=>["educationLevel","schoolName"].includes(k)) && application.trustPass?.education?.status==="approved")update["trustPass.education.status"]="supplement";
   if (sensitive.length) {
     update.reviewStatus = "reviewing";
     update.nextRoundStatus = "not_ready";
@@ -419,5 +434,5 @@ module.exports = {
   updateTwoWeeksProfile,
   submitTwoWeeksVerificationDocument,
   getTwoWeeksVerificationDocumentStatus,
-  __test: { matchIsActive },
+  __test: { matchIsActive, optionalEnum },
 };

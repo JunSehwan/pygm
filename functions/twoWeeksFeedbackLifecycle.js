@@ -7,6 +7,7 @@ const {
 const { isMatchingRestricted } = require("./twoWeeksSanctionPolicy");
 const { getTwoWeeksFeedbacks } = require("./twoWeeksFeedbackPrivateStore");
 
+
 if (!admin.apps.length) {
   admin.initializeApp();
 }
@@ -66,6 +67,15 @@ function getFeedbackStatus(feedbacks = {}) {
   return "waiting";
 }
 
+// 이전 회차의 늦은 피드백 이벤트가 새 회차의 currentProposal과 상태를 지우지 않도록 보호합니다.
+function canProcessFeedbackForMatch(application = {}, matchId = "") {
+  if (!matchId) return false;
+  const activeId = String(application?.currentProposal?.matchId || "").trim();
+  if (activeId) return activeId === matchId;
+  const lastCompleted = String(application?.lastCompletedMatchId || "").trim();
+  return !lastCompleted || lastCompleted === matchId;
+}
+
 function getCommonPostMeetingPatch({ matchId = "", nowClient = "" }) {
   const deleteField = admin.firestore.FieldValue.delete();
   return {
@@ -81,10 +91,10 @@ function getCommonPostMeetingPatch({ matchId = "", nowClient = "" }) {
   };
 }
 
-function buildPostMeetingPatch({ application = {}, matchId = "", nowClient = "", mutualContactConsent = false }) {
+function buildPostMeetingPatch({ application = {}, matchId = "", nowClient = "", mutualContactConsent = false, paidMember = false }) {
   const common = getCommonPostMeetingPatch({ matchId, nowClient });
 
-  if (!isDepositEligible(application.deposit || {})) {
+  if (!paidMember && !isDepositEligible(application.deposit || {})) {
     return {
       ...common,
       matchingStatus: "paused",
@@ -127,20 +137,22 @@ function buildPostMeetingPatch({ application = {}, matchId = "", nowClient = "",
   };
 }
 
-function getPostMeetingRequestStatus(application = {}, mutualContactConsent = false) {
-  if (!isDepositEligible(application.deposit || {})) return "top_up_required";
+function getPostMeetingRequestStatus(application = {}, mutualContactConsent = false, paidMember = false) {
+  if (!paidMember && !isDepositEligible(application.deposit || {})) return "top_up_required";
   if (isMatchingRestricted(application)) return "sanction_restricted";
   return mutualContactConsent ? "contact_connected" : "queued";
 }
 
-async function pauseParticipantsForAdminReview({ db, participantIds = [], matchId = "", nowClient = "" }) {
+async function pauseParticipantsForAdminReview({ db, participantIds = [], matchId = "", nowClient = "", paidPolicy = false }) {
   const deleteField = admin.firestore.FieldValue.delete();
-  const batch = db.batch();
-
-  participantIds.forEach((applicationId) => {
-    batch.set(
-      db.collection("twoweeksApplications").doc(applicationId),
-      {
+  return db.runTransaction(async (tx) => {
+    const refs = participantIds.map((id) => db.collection("twoweeksApplications").doc(id));
+    const snaps = await Promise.all(refs.map((ref) => tx.get(ref)));
+    let count = 0;
+    refs.forEach((ref, index) => {
+      const snap = snaps[index];
+      if (!snap.exists || !canProcessFeedbackForMatch(snap.data(), matchId)) return;
+      tx.set(ref, {
         currentProposal: deleteField,
         schedule: deleteField,
         matchingStatus: "paused",
@@ -150,18 +162,21 @@ async function pauseParticipantsForAdminReview({ db, participantIds = [], matchI
         nextRoundStatus: "admin_review",
         matchingAvailability: "paused",
         matchingPauseReason: "no_show_review",
-        lastCompletedMatchId: matchId,
-        lastCompletedAt: admin.firestore.FieldValue.serverTimestamp(),
-        lastCompletedAtClient: nowClient,
+        // An unverified meeting/no-show is not a completed NORMAL meeting.
+        // Keep first-normal-meeting benefits available until an operator rules.
+        ...(paidPolicy ? {lastReviewedIssueMatchId:matchId} : {
+          lastCompletedMatchId:matchId,
+          lastCompletedAt:admin.firestore.FieldValue.serverTimestamp(),
+          lastCompletedAtClient:nowClient,
+        }),
         pausedAt: admin.firestore.FieldValue.serverTimestamp(),
         pausedAtClient: nowClient,
         updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-      },
-      { merge: true }
-    );
+      }, { merge: true });
+      count += 1;
+    });
+    return count;
   });
-
-  await batch.commit();
 }
 
 exports.processTwoWeeksCompletedFeedback = onDocumentUpdated(
@@ -229,7 +244,8 @@ exports.processTwoWeeksCompletedFeedback = onDocumentUpdated(
     // 노쇼/불참 신고가 접수되는 즉시 양쪽 모두 자동 다음 매칭을 멈추고 관리자 판정을 기다립니다.
     if (summary.needsAdminReview) {
       await Promise.all([
-        pauseParticipantsForAdminReview({ db, participantIds, matchId, nowClient }),
+        pauseParticipantsForAdminReview({ db, participantIds, matchId, nowClient,
+          paidPolicy: after.pricingPolicySnapshot?.version === 'twoweeks_billing_2026_11_v1' }),
         matchRef.set(
           {
             nextRoundLifecycleStatus: "admin_review",
@@ -266,19 +282,53 @@ exports.processTwoWeeksCompletedFeedback = onDocumentUpdated(
     });
     if (allParticipantsProcessed) return null;
 
-    const applicationSnaps = await Promise.all(
-      participantIds.map((applicationId) => db.collection("twoweeksApplications").doc(applicationId).get())
-    );
+    const appliedCount = await db.runTransaction(async (tx) => {
+      const latestMatchSnap = await tx.get(matchRef);
+      if (!latestMatchSnap.exists) return 0;
+      const latestMatch = latestMatchSnap.data() || {};
+      if (latestMatch?.nextRoundLifecycleStatus === "processed") return 0;
+      const refs = participantIds.map((applicationId) => db.collection("twoweeksApplications").doc(applicationId));
+      const applicationSnaps = await Promise.all(refs.map((ref) => tx.get(ref)));
 
-    const applications = Object.fromEntries(
+      const applications = Object.fromEntries(
       applicationSnaps
         .filter((snap) => snap.exists)
         .map((snap) => [snap.id, { id: snap.id, ...snap.data() }])
     );
 
-    const batch = db.batch();
+    // Reserve one of 20 manual gift vouchers when a verified external-platform
+    // female finishes her first NORMAL meeting and submits private feedback.
+    // The voucher is NEVER sent automatically; the operator marks it paid.
+    const femaleId=latestMatch.femaleApplicationId;
+    const female=applications[femaleId];
+    const femaleSnapshot=latestMatch.pricingPolicySnapshot?.members?.[femaleId];
+    const external=female?.billingBenefits?.externalFirstMeeting || {};
+    const giftEligible=Boolean(female && femaleSnapshot?.policyVersion === "twoweeks_billing_2026_11_v1" &&
+      femaleSnapshot.externalOnly !== true && femaleSnapshot.feeSource === "external_paid" && external.status === "reserved" &&
+      external.reservedMatchId === matchId && !external.usedMatchId &&
+      !female.lastCompletedMatchId && feedbacks[femaleId]?.meetingResult === "met");
+    const giftRef=db.collection("twoweeksGiftVoucherClaims").doc(femaleId);
+    const campaignRef=db.collection("twoweeksGiftVoucherCampaigns").doc("external_first_meeting_2026");
+    const giftSnap=giftEligible ? await tx.get(giftRef) : null;
+    const campaignSnap=giftEligible ? await tx.get(campaignRef) : null;
+    if (giftEligible && !giftSnap.exists) {
+      const count=Number(campaignSnap?.data()?.reservedCount || 0);
+      if (!Number.isInteger(count) || count<0 || count>20) throw new Error("GIFT_CAMPAIGN_COUNTER_INVALID");
+      if (count<20) {
+        tx.set(giftRef,{applicationId:femaleId,matchId,amount:10000,sequence:count+1,
+          status:"pending",campaignId:"external_first_meeting_2026",completedAtClient:nowClient,
+          completedAt:admin.firestore.FieldValue.serverTimestamp()});
+        tx.set(campaignRef,{reservedCount:count+1,limit:20,amountPerPerson:10000,
+          updatedAt:admin.firestore.FieldValue.serverTimestamp()},{merge:true});
+        tx.update(db.collection("twoweeksApplications").doc(femaleId), {
+          "billingBenefits.giftVoucher":{status:"pending",matchId,amount:10000,sequence:count+1}
+        });
+      }
+    }
+
+    let appliedCount = 0;
     const nextRoundRequests = {};
-    const existingConnectionOutcome = after?.connectionOutcome || {};
+    const existingConnectionOutcome = latestMatch?.connectionOutcome || {};
     const connectionOutcomePatch = existingConnectionOutcome?.status
       ? {}
       : {
@@ -294,22 +344,30 @@ exports.processTwoWeeksCompletedFeedback = onDocumentUpdated(
     participantIds.forEach((applicationId) => {
       const application = applications[applicationId];
       const feedback = feedbacks[applicationId];
-      const existingRequest = after.nextRoundRequests?.[applicationId] || {};
+      const existingRequest = latestMatch.nextRoundRequests?.[applicationId] || {};
       const alreadyProcessed = Boolean(
         existingRequest.processedAtClient || existingRequest.processedByUid || existingRequest.processedBy
       );
-      if (!application || !feedback || alreadyProcessed) return;
+      if (!application || !feedback || alreadyProcessed || !canProcessFeedbackForMatch(application, matchId)) return;
+      appliedCount += 1;
 
+      const memberSnapshot=latestMatch.pricingPolicySnapshot?.members?.[applicationId] || {};
+      const paidMember=memberSnapshot.policyVersion === "twoweeks_billing_2026_11_v1";
+      const feePatch=paidMember ? require('./twoWeeksBillingLifecycle').finalizeMeetingFee(application, matchId, memberSnapshot,
+        admin.firestore.FieldValue, nowClient) : {};
       const patch = buildPostMeetingPatch({
         application,
         matchId,
         nowClient,
         mutualContactConsent: summary.mutualContactConsent,
+        paidMember,
       });
-      const requestStatus = getPostMeetingRequestStatus(application, summary.mutualContactConsent);
+      const requestStatus = getPostMeetingRequestStatus(application, summary.mutualContactConsent, paidMember);
 
-      batch.set(
-        db.collection("twoweeksApplications").doc(applicationId),
+      const applicationRef = db.collection("twoweeksApplications").doc(applicationId);
+      if (Object.keys(feePatch).length) tx.update(applicationRef, feePatch);
+      tx.set(
+        applicationRef,
         {
           ...patch,
           ...(summary.mutualContactConsent
@@ -344,7 +402,7 @@ exports.processTwoWeeksCompletedFeedback = onDocumentUpdated(
       };
     });
 
-    batch.set(
+    tx.set(
       matchRef,
       {
         feedbackStatus: "completed",
@@ -357,7 +415,7 @@ exports.processTwoWeeksCompletedFeedback = onDocumentUpdated(
               contactOpenedAtClient: nowClient,
             }
           : {}),
-        nextRoundRequests,
+        nextRoundRequests: { ...(latestMatch.nextRoundRequests || {}), ...nextRoundRequests },
         nextRoundLifecycleStatus: "processed",
         nextRoundProcessedAt: admin.firestore.FieldValue.serverTimestamp(),
         nextRoundProcessedAtClient: nowClient,
@@ -366,9 +424,11 @@ exports.processTwoWeeksCompletedFeedback = onDocumentUpdated(
       { merge: true }
     );
 
-    await batch.commit();
+    return appliedCount;
+    });
 
     logger.info("[TwoWeeksFeedbackLifecycle] post meeting processed", {
+      appliedCount,
       matchId,
       participantIds,
       mutualContactConsent: summary.mutualContactConsent,
@@ -378,3 +438,5 @@ exports.processTwoWeeksCompletedFeedback = onDocumentUpdated(
     return null;
   }
 );
+
+exports.__test = { canProcessFeedbackForMatch };

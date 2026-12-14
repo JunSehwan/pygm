@@ -1,21 +1,19 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
+import { createPortal } from "react-dom";
 import {
-  FiArrowLeft, FiChevronRight, FiCheckCircle, FiClock, FiGift,
+  FiChevronRight, FiGift, FiSliders, FiAward,
   FiLogOut, FiMapPin,
   FiShield, FiUser, FiCreditCard, FiSettings, FiExternalLink, FiAlertCircle,
 } from "react-icons/fi";
+import ui from "./DashboardUI.module.css";
+import { MY_TAB_TITLES } from "./dashboardNavigation";
 import { profileCompletion } from "./dashboardHomeState";
 import { getMyMatchingControl } from "./myPageModel.mjs";
 import { getDepositBalance, getDepositTopUpRequiredAmount, formatWon } from "../TwoWeeksShared/depositPolicy";
 import { MATCHING_OPTION_LABELS } from "../TwoWeeksShared/matchingCompatibility";
 
-const MENU = {
-  profile: "내 프로필", conditions: "나의 소개조건", availability: "활동지역 · 가능시간",
-  status: "신청 · 인증현황", deposit: "만남 보증금", invite: "친구 초대",
-  withdrawal: "회원 탈퇴",
-};
-const CARD = "rounded-[13px] border border-solid border-[#e7edf5] bg-white px-4 py-4 shadow-[0_4px_18px_rgba(31,59,102,.025)] sm:px-5";
+const CARD = ui.panel;
 const POLICY_LINKS = [
   { name: "공지사항", href: "https://delightful-quokka-ae8.notion.site/3fffb004cc258013b3f0f9a15a439b90?pvs=74" },
   { name: "자주 묻는 질문", href: "https://delightful-quokka-ae8.notion.site/3fffb004cc2580f5a2b1e4f46aac82ad?v=3fffb004cc2580369f8c000c982563e6&source=copy_link" },
@@ -45,7 +43,8 @@ function verificationInfo(application) {
 function depositLabel(deposit = {}) {
   const balance = getDepositBalance(deposit);
   const topup = getDepositTopUpRequiredAmount(deposit);
-  if (deposit.status === "exempt" || deposit.exempted === true) return "면제";
+  if (deposit.policySource === "female_default_2026" && deposit.status === "waived") return "상호 수락 후 안내";
+  if (deposit.status === "waived" || deposit.status === "exempt" || deposit.exempted === true) return "면제";
   if (deposit.refundRequest?.status === "requested" || deposit.refundRequest?.status === "pending") return "반환 처리 중";
   if (deposit.status === "refunded" || deposit.refundRequest?.status === "completed") return "반환 완료";
   if (deposit.status === "confirmed") return `${formatWon(balance)} 유지 중`;
@@ -61,14 +60,23 @@ function Pair({ name, value }) {
   </div>;
 }
 function DetailCard({ title, children }) {
-  return <section className={CARD}><h3 className="mb-3 text-[16px] font-black text-[#142c46]">{title}</h3><dl>{children}</dl></section>;
+  return <section className={CARD}><h3 className={ui.heading + " mb-2"}>{title}</h3><dl>{children}</dl></section>;
 }
-function MenuItem({ title, detail, Icon, onClick }) {
-  return <button type="button" onClick={onClick} className="flex min-h-[56px] w-full items-center gap-3 border-b border-[#edf1f6] py-3 text-left transition-colors last:border-b-0 hover:text-[#2467c9] focus-visible:rounded-md focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#326bda]">
-    <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#f2f6fc] text-[#4776b9]"><Icon size={18} /></span>
-    <span className="min-w-0 flex-1"><span className="block text-[14px] font-bold text-[#19334f]">{title}</span>{detail ? <span className="mt-0.5 block break-keep text-[12px] leading-5 text-[#788ba1]">{detail}</span> : null}</span>
-    <FiChevronRight className="shrink-0 text-[#9aabbc]" aria-hidden="true" />
-  </button>;
+function MenuItem({ title, detail, icon: Icon, onClick }) {
+  return (
+    <div>
+      <button type="button" onClick={onClick} className={ui.menuRow}>
+        <span className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-[var(--tw-dashboard-soft)] text-[var(--tw-dashboard-accent)]">
+          <Icon size={18} aria-hidden="true" />
+        </span>
+        <span className="min-w-0 flex-1">
+          <span className="block text-sm font-semibold">{title}</span>
+          {detail && <span className={ui.copy + " mt-0.5 block !text-xs"}>{detail}</span>}
+        </span>
+        <FiChevronRight className="shrink-0 text-[var(--tw-dashboard-muted)]" aria-hidden="true" />
+      </button>
+    </div>
+  );
 }
 function MyProfilePhoto({ src }) {
   const [state, setState] = useState(src ? "loading" : "empty");
@@ -94,13 +102,14 @@ function MatchingSettings({ application, busy, onChange, onViewIntro }) {
     <div className="flex items-center justify-between gap-3">
       <div><h3 className="text-[16px] font-black text-[#142c46]">새로운 소개 받기</h3><p className="mt-1 text-[13px] text-[#7389a2]">{control.label}</p></div>
       <button type="button" role="switch" aria-label="새로운 소개 받기" aria-checked={control.active} disabled={disabled} title={disabled ? control.reason : control.active ? "새 소개 받기 쉬기" : "새 소개 다시 받기"}
-        onClick={() => onChange?.(control.action)} className={`relative h-[34px] w-[61px] rounded-full transition disabled:cursor-not-allowed disabled:opacity-60 ${control.active ? "bg-[#326bda]" : "bg-[#c4cfdd]"}`}>
+        onClick={() => onChange?.(control.action)} className={`relative h-[34px] w-[61px] rounded-full transition disabled:cursor-not-allowed disabled:opacity-60 ${control.active ? "bg-[var(--tw-dashboard-accent)]" : "bg-[#c4cfdd]"}`}>
         <span className={`absolute top-[4px] h-[26px] w-[26px] rounded-full bg-white shadow-sm transition-all ${control.active ? "left-[31px]" : "left-[4px]"}`} />
       </button>
     </div>
     {busy ? <p role="status" className="mt-3 text-xs text-[#567ba9]">설정을 확인하고 있어요.</p> : null}
+    {control.needsReentry ? <p className="mt-3 break-keep rounded-lg bg-blue-50 px-3 py-2 text-[12px] font-semibold leading-5 text-blue-800">이전 만남은 완료됐지만 다음 회차는 아직 시작하지 않았어요. 스위치를 눌러 매칭풀 복귀를 진행해 주세요.</p> : null}
     {!busy && !control.action && control.reason ? <p className="mt-3 break-keep text-[13px] leading-5 text-[#667c95]">{control.reason}</p> : null}
-    {control.inProgress ? <button type="button" onClick={onViewIntro} className="mt-2 text-[13px] font-bold text-[#326bda] hover:underline">현재 소개 보기 →</button> : null}
+    {control.inProgress ? <button type="button" onClick={onViewIntro} className="mt-2 text-[13px] font-bold text-[var(--tw-dashboard-accent)] hover:underline">현재 소개 보기 →</button> : null}
   </section>;
 }
 function Conditions({ application, onEdit }) {
@@ -122,65 +131,98 @@ function Conditions({ application, onEdit }) {
       <Pair name="가장 편한 지역" value={basic.preferredArea} />
       <Pair name="가능시간" value={list(basic.availableTimeSlots)} />
     </DetailCard>
-    <p className="px-1 text-xs leading-5 text-[#74879d]">현재 소개조건은 실제 저장된 값만 표시해요. 수정은 기존 프로필 편집 권한 및 제한 정책을 따릅니다.</p>
-    <button type="button" onClick={onEdit} className="w-full rounded-xl border border-[#a9c3ec] bg-white px-4 py-3 text-sm font-bold text-[#326bda]">수정 가능한 항목 확인하기</button>
+    <button type="button" onClick={onEdit} className={ui.primary + " w-full"}>상대 선호 수정</button>
   </div>;
 }
 export default function MyPage({
   application, view = "overview", onNavigate, onGoIntro, onLogout, busyMatching, onMatchingChange,
-  profileContent, depositContent, statusContent, inviteContent, withdrawalContent,
+  profileContent, preferencesContent, trustContent, depositContent, statusContent, inviteContent, withdrawalContent,
 }) {
   const basic = application?.basic || {};
   const identity = application?.identity || {};
   const completed = useMemo(() => profileCompletion(application), [application]);
   const verification = verificationInfo(application);
   const imageSrc = identity?.representativePhoto?.previewUrl || identity?.representativePhoto?.url || "";
-  const myView = MENU[view] ? view : "overview";
-  return <div className="space-y-2 pb-3">
+  const myView = Object.hasOwn(MY_TAB_TITLES, view) ? view : "overview";
+  const [loggingOut,setLoggingOut]=useState(false);
+  const [confirmLogout, setConfirmLogout] = useState(false);
+  return <div className="space-y-3 pb-3">
     {myView === "overview" ? <>
-      <button type="button" onClick={() => onNavigate("profile")} className={`${CARD} block w-full text-left`}>
+      <button type="button" onClick={() => onNavigate("profile")} className={`${CARD} block w-full text-left hover:bg-[var(--tw-dashboard-soft)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--tw-dashboard-accent)]`}>
         <div className="flex items-center gap-4">
           <MyProfilePhoto src={imageSrc}/>
           <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-1"><h2 className="truncate text-[21px] font-black text-[#142c46]">{basic.nickname || basic.name || "내 프로필"}</h2><FiChevronRight className="shrink-0 text-[#8599b0]" /></div>
+            <div className="flex items-center gap-1"><h2 className="truncate text-xl font-bold">{basic.nickname || basic.name || "내 프로필"}</h2><FiChevronRight className="shrink-0 text-[#8599b0]" /></div>
             <p className="mt-1 break-keep text-[13px] font-semibold leading-5 text-[#6b8097]">{parseAge(basic)} · {identity.jobCategory || "직업 미입력"}</p>
             <p className="mt-1 line-clamp-1 text-xs text-[#8a9bac]">{list(basic.activityAreas) || "지역 미입력"}</p>
           </div>
         </div>
-        <div className="mt-5 flex items-center justify-between"><span className="text-xs font-bold text-[#6b8097]">프로필 완성도</span><strong className="text-sm text-[#326bda]">{completed.percent}%</strong></div>
-        <div role="progressbar" aria-valuenow={completed.percent} aria-valuemin={0} aria-valuemax={100} className="mt-2 h-2 overflow-hidden rounded-full bg-[#e7eef8]"><div className="h-full rounded-full bg-[#326bda]" style={{ width: `${completed.percent}%` }} /></div>
+        <div className="mt-5 flex items-center justify-between"><span className="text-xs font-bold text-[#6b8097]">필수 프로필</span><strong className="text-sm text-[var(--tw-dashboard-accent)]">{completed.percent}%</strong></div>
+        <div role="progressbar" aria-valuenow={completed.percent} aria-valuemin={0} aria-valuemax={100} className="mt-2 h-2 overflow-hidden rounded-full bg-[#e7eef8]"><div className="h-full rounded-full bg-[var(--tw-dashboard-accent)]" style={{ width: `${completed.percent}%` }} /></div>
       </button>
       <section className={CARD}>
-        <h3 className="mb-1 text-[15px] mb-2 font-black text-[#1e3b5a]">내 정보</h3>
-        <MenuItem title="나의 소개조건" Icon={FiSettings} onClick={() => onNavigate("conditions")} />
-        <MenuItem title="활동지역 · 가능시간" Icon={FiMapPin} onClick={() => onNavigate("availability")} />
-        <MenuItem title="신청 · 인증현황" Icon={FiShield} onClick={() => onNavigate("status")} />
-        <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 border-t border-[#eef2f7] pt-3 text-xs font-semibold text-[#66809d]">
-          <span>본인인증 <strong className="text-[#2c658b]">{verification.identity}</strong></span>
-          <span>직업인증 <strong className="text-[#2c658b]">{verification.job}</strong></span>
+        <h2 className={ui.heading + " mb-1"}>내 정보</h2>
+        <div className={ui.menuGroup}>
+          <MenuItem title="내 취향" detail="MBTI·관심사·상대 선호" icon={FiSliders} onClick={() => onNavigate("preferences")} />
+          <MenuItem title="나의 소개조건" icon={FiSettings} onClick={() => onNavigate("conditions")} />
+          <MenuItem title="활동지역·가능시간" icon={FiMapPin} onClick={() => onNavigate("availability")} />
+          <MenuItem title="신청·인증현황" detail={`본인인증 ${verification.identity} · 직업인증 ${verification.job}`} icon={FiShield} onClick={() => onNavigate("status")} />
+          <MenuItem title="신뢰패스" detail="선택 인증과 배지" icon={FiAward} onClick={() => onNavigate("trust")} />
         </div>
       </section>
       <MatchingSettings application={application} busy={busyMatching} onChange={onMatchingChange} onViewIntro={onGoIntro} />
-      <section className={CARD}><h3 className="text-[15px] mb-2 font-black text-[#1e3b5a]">만남 보증금</h3><MenuItem title="보증금 현황 · 이용내역 · 반환" detail={depositLabel(application?.deposit)} Icon={FiCreditCard} onClick={() => onNavigate("deposit")} /></section>
-      <section className={CARD}><h3 className="text-[15px] mb-2 font-black text-[#1e3b5a]">혜택</h3><MenuItem title="친구 초대" detail="초대 링크 및 혜택 확인" Icon={FiGift} onClick={() => onNavigate("invite")} /></section>
-      <section className={CARD}><h3 className="text-[15px] mb-2 font-black text-[#1e3b5a]">고객지원</h3>
+      <section className={CARD}><h3 className={ui.heading + " mb-1"}>만남 보증금</h3><MenuItem title="보증금 현황 · 이용내역 · 반환" detail={depositLabel(application?.deposit)} icon={FiCreditCard} onClick={() => onNavigate("deposit")} /></section>
+      <section className={CARD}><h3 className={ui.heading + " mb-1"}>혜택</h3><MenuItem title="친구 초대" detail="초대 링크 및 혜택 확인" icon={FiGift} onClick={() => onNavigate("invite")} /></section>
+      <section className={CARD}><h3 className={ui.heading + " mb-1"}>고객지원</h3>
         {POLICY_LINKS.map(({ name, href }) => <a key={href} href={href} target="_blank" rel="noopener noreferrer" className="flex min-h-12 items-center justify-between border-b border-[#edf1f6] text-sm font-bold text-[#1e3b5a] last:border-b-0">{name}<FiExternalLink className="text-[#9aacc0]" /></a>)}
         <Link href="/about/service" className="flex min-h-12 items-center justify-between border-b border-[#edf1f6] text-sm font-bold text-[#1e3b5a]">이용약관<FiChevronRight className="text-[#9aacc0]" /></Link>
         <Link href="/about/privacy" className="flex min-h-12 items-center justify-between text-sm font-bold text-[#1e3b5a]">개인정보처리방침<FiChevronRight className="text-[#9aacc0]" /></Link>
       </section>
-      <section className={CARD}><h3 className="text-[15px] mb-2 font-black text-[#1e3b5a]">계정</h3>
-        <MenuItem title="로그아웃" Icon={FiLogOut} onClick={onLogout} />
-        <MenuItem title="회원 탈퇴" Icon={FiAlertCircle} onClick={() => onNavigate("withdrawal")} />
+      <section className={CARD}><h3 className={ui.heading + " mb-1"}>계정</h3>
+        <MenuItem title="로그아웃" icon={FiLogOut} onClick={() => setConfirmLogout(true)} />
+        <MenuItem title="회원 탈퇴" icon={FiAlertCircle} onClick={() => onNavigate("withdrawal")} />
       </section>
     </> : <>
 
       {myView === "profile" ? <>{profileContent}</> : null}
-      {myView === "conditions" ? <Conditions application={application} onEdit={() => onNavigate("profile")} /> : null}
-      {myView === "availability" ? <div className="space-y-4"><DetailCard title="현재 가능한 만남 조건"><Pair name="활동지역" value={list(basic.activityAreas)} /><Pair name="가장 편한 지역" value={basic.preferredArea} /><Pair name="가능시간" value={list(basic.availableTimeSlots)} /></DetailCard><button type="button" onClick={() => onNavigate("profile")} className="w-full rounded-xl bg-[#326bda] px-4 py-3 text-sm font-bold text-white">프로필에서 수정하기</button></div> : null}
+      {myView === "preferences" ? preferencesContent : null}
+      {myView === "trust" ? trustContent : null}
+      {myView === "conditions" ? <Conditions application={application} onEdit={() => onNavigate("preferences")} /> : null}
+      {myView === "availability" ? <div className="space-y-4"><DetailCard title="현재 가능한 만남 조건"><Pair name="활동지역" value={list(basic.activityAreas)} /><Pair name="가장 편한 지역" value={basic.preferredArea} /><Pair name="가능시간" value={list(basic.availableTimeSlots)} /></DetailCard><button type="button" onClick={() => onNavigate("profile")} className="w-full rounded-xl bg-[var(--tw-dashboard-accent)] px-4 py-3 text-sm font-bold text-white">프로필에서 수정하기</button></div> : null}
       {myView === "status" ? statusContent : null}
       {myView === "deposit" ? depositContent : null}
       {myView === "invite" ? inviteContent : null}
       {myView === "withdrawal" ? withdrawalContent : null}
     </>}
+    {confirmLogout && typeof document !== "undefined" ? createPortal(
+      <div className="fixed inset-0 z-[10030] flex items-center justify-center bg-black/45 px-5" onMouseDown={(event) => { if (!loggingOut && event.target === event.currentTarget) setConfirmLogout(false); }}>
+        <section role="alertdialog" aria-modal="true" aria-labelledby="tw-logout-title" className="w-full max-w-[380px] rounded-[20px] border border-solid border-[#e0e8f2] bg-white p-6 shadow-2xl">
+          <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-2xl bg-[var(--tw-dashboard-soft,#eaf5fd)] text-[var(--tw-dashboard-accent,#175e8c)]">
+            <FiLogOut size={21} aria-hidden="true" />
+          </div>
+          <h2 id="tw-logout-title" className={ui.heading}>로그아웃할까요?</h2>
+          <div className="mt-5 grid grid-cols-2 gap-2">
+            <button type="button" disabled={loggingOut} onClick={() => setConfirmLogout(false)} className={ui.secondary}>취소</button>
+            <button
+              type="button"
+              disabled={loggingOut}
+              aria-busy={loggingOut}
+              onClick={async () => {
+                if (loggingOut) return;
+                setLoggingOut(true);
+                try {
+                  await onLogout?.();
+                } finally {
+                  setLoggingOut(false);
+                }
+              }}
+              className={ui.primary}
+            >
+              {loggingOut ? "로그아웃 중…" : "로그아웃"}
+            </button>
+          </div>
+        </section>
+      </div>, document.body
+    ) : null}
   </div>;
 }

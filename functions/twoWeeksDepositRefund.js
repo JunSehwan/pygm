@@ -50,6 +50,15 @@ function isRefundRequestPending(deposit = {}) {
   return deposit?.refundRequest?.status === "requested" || deposit?.status === "refund_requested";
 }
 
+// A cancellation awaiting manual settlement must block both new refund
+// requests and the completion of previously requested refunds.
+function hasPendingDepositReview(application = {}) {
+  const deposit = application.deposit || {};
+  return String(application.nextRoundStatus || "") === "admin_review" ||
+    Number(deposit.reviewHoldAmount || 0) > 0 ||
+    Number(deposit.pendingDeductionAmount || 0) > 0;
+}
+
 function hasActiveMatchingObligation(application = {}) {
   const matchingStatus = String(application?.matchingStatus || "");
   const scheduleStatus = String(application?.scheduleStatus || application?.schedule?.status || "");
@@ -277,7 +286,7 @@ const requestTwoWeeksDepositRefund = onCall(
         throw new HttpsError("already-exists", "이미 예치금 반환 요청이 접수되어 있습니다.");
       }
 
-      if (hasActiveMatchingObligation(application)) {
+      if (hasActiveMatchingObligation(application) || hasPendingDepositReview(application)) {
         throw new HttpsError(
           "failed-precondition",
           "진행 중인 제안 또는 만남 일정이 있습니다. 해당 만남을 먼저 정리한 뒤 예치금 반환을 요청해주세요."
@@ -419,6 +428,11 @@ const completeTwoWeeksDepositRefund = onCall(
       if (refundRequest.status !== "requested") {
         throw new HttpsError("failed-precondition", "처리 대기 중인 예치금 반환 요청이 없습니다.");
       }
+      // A pending cancellation review holds money even if an old refund
+      // request exists. Never pay out a balance still under investigation.
+      if (hasPendingDepositReview(application)) {
+        throw new HttpsError("failed-precondition", "보증금 차감 심사가 완료된 뒤 반환 처리해주세요.");
+      }
 
       const currentBalance = getBalance(deposit);
       if (currentBalance <= 0) {
@@ -538,4 +552,5 @@ const completeTwoWeeksDepositRefund = onCall(
 module.exports = {
   requestTwoWeeksDepositRefund,
   completeTwoWeeksDepositRefund,
+  hasPendingDepositReview,
 };

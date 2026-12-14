@@ -118,7 +118,7 @@ export default function GuideDirectory({ supportUrl }) {
               type="search"
               value={query}
               onChange={(event) => setQuery(event.target.value)}
-              placeholder="예: 사진, 일정, 연락처, 예치금, 탈퇴"
+              placeholder="예: 사진, 일정, 연락처, 만남 보증금, 탈퇴"
               className="h-16 w-full rounded-2xl border border-slate-300 bg-white pl-14 pr-14 text-base font-bold text-slate-950 shadow-[0_16px_50px_rgba(15,23,42,0.08)] outline-none transition placeholder:font-medium placeholder:text-slate-400 focus:border-[#d85b48] focus:ring-4 focus:ring-[#d85b48]/10"
             />
             {query ? (

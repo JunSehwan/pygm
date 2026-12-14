@@ -1,22 +1,29 @@
+const {redactText} = require("./twoWeeksPublicProfilePolicy");
+const { assertRequiredApplicationFields } = require("./twoWeeksRegistrationInput");
+const {sanitizeReligionPreferences} = require("./twoWeeksSensitiveProfilePolicy");
 const { onCall, HttpsError } = require("firebase-functions/v2/https");
 const admin = require("firebase-admin");
 const crypto = require("crypto");
+const { isAdminUid } = require("./twoWeeksCallerAuth");
 const {
   isTwoWeeksTestPhone,
+  isReservedTwoWeeksTestPhone,
+  isAuthorizedTwoWeeksQaIdentity,
   normalizeTwoWeeksPhone,
 } = require("./twoWeeksTestAuth");
 const {
   TWOWEEKS_MAX_PROFILE_PHOTOS,
   TWOWEEKS_MIN_PROFILE_PHOTOS,
 } = require("./twoWeeksProfilePhotoPolicy");
-const { resolveApplicationMarketingData } = require("./twoWeeksMarketingAttribution");
-const { buildInitialDeposit } = require("./twoWeeksInitialDepositPolicy");
+const { resolveApplicationMarketingData, sanitizeUtmAttribution } = require("./twoWeeksMarketingAttribution");
+const { buildInitialDeposit, normalizeGender } = require("./twoWeeksInitialDepositPolicy");
 
 if (!admin.apps.length) {
   admin.initializeApp();
 }
 
 const REGION = "asia-northeast3";
+const {POLICY_VERSION}=require("./twoWeeksBillingPolicy");
 
 function onlyDigits(value = "") {
   return String(value || "").replace(/[^0-9]/g, "");
@@ -46,95 +53,86 @@ function formatKoreanPhone(value = "") {
   return digits;
 }
 
-function duplicateApplicationError() {
+function duplicateApplicationError(kind = "phone") {
   return new HttpsError(
     "already-exists",
-    "이미 가입된 연락처 또는 본인인증 정보가 있습니다. 새로 가입하지 말고 기존 신청현황에서 확인해주세요."
+    kind === "phone"
+      ? "이미 신청한 연락처예요. 기존 신청현황에서 확인해주세요."
+      : "기존 신청 정보를 확인해야 해요. 신청현황에서 조회되지 않으면 고객센터에 문의해주세요.",
+    { duplicateKind: kind }
   );
 }
 
-async function findExistingApplicationByPhone(phone, excludeApplicationId = "") {
-  const normalizedPhone = normalizeTwoWeeksPhone(phone);
-  if (!normalizedPhone) return null;
-
-  const db = admin.firestore();
-  const queries = [
-    db.collection("twoweeksApplications").where("basic.phoneNormalized", "==", normalizedPhone).limit(3),
-    db.collection("twoweeksApplications").where("phoneIdentityVerification.phone", "==", normalizedPhone).limit(3),
-    db.collection("twoweeksApplications").where("basic.phone", "==", formatKoreanPhone(normalizedPhone)).limit(3),
-    db.collection("twoweeksApplications").where("basic.phone", "==", normalizedPhone).limit(3),
-  ];
-
-  for (const query of queries) {
-    const snap = await query.get();
-    const found = snap.docs.find((doc) => doc.id !== excludeApplicationId);
-    if (found) return { id: found.id, data: found.data() || {} };
-  }
-
-  return null;
+function isOpenApplication(snap, excludeApplicationId) {
+  if (!snap.exists || snap.id === excludeApplicationId) return false;
+  const application = snap.data();
+  return application.status !== "withdrawn" && application.withdrawal?.status !== "completed";
 }
 
-async function findExistingApplicationByCiHash(ciHash, excludeApplicationId = "") {
-  const normalizedHash = String(ciHash || "").trim();
-  if (!normalizedHash) return null;
+function currentApplicationPhone(application) {
+  return normalizeTwoWeeksPhone(application.basic?.phoneNormalized || application.basic?.phone ||
+    application.phoneIdentityVerification?.phone || application.phone || "");
+}
 
-  const snap = await admin
-    .firestore()
-    .collection("twoweeksIdentityVerifications")
-    .where("ciHash", "==", normalizedHash)
-    .limit(10)
-    .get();
+// A claim or verification can outlive its application when cleanup is interrupted.
+// Only the linked application establishes whether a previous registration still exists.
+async function hasOpenLinkedApplication(db, applicationId, excludeApplicationId, read) {
+  const id = String(applicationId || "").trim();
+  if (!id || id === excludeApplicationId) return false;
+  const snap = await read(db.collection("twoweeksApplications").doc(id));
+  return isOpenApplication(snap, excludeApplicationId);
+}
 
-  for (const doc of snap.docs) {
-    const data = doc.data() || {};
-    const applicationId = String(data.applicationId || "").trim();
-    if (applicationId && applicationId !== excludeApplicationId) {
-      return { id: applicationId };
+async function assertClaimAvailable(db, ref, applicationId, read) {
+  const snap = await read(ref);
+  if (!snap.exists) return;
+  if (!String(snap.data().applicationId || "").trim()) {
+    throw new HttpsError("failed-precondition", "신청 정보를 확인하지 못했어요. 문제가 계속되면 고객센터에 문의해주세요.");
+  }
+  if (await hasOpenLinkedApplication(db, snap.data().applicationId, applicationId, read)) {
+    // A claim alone doesn't establish that the number can open the current dashboard.
+    throw duplicateApplicationError("identity");
+  }
+}
+
+async function assertNoDuplicateApplication({ phone, ciHash = "", applicationId = "", verificationApplicationId = "" }) {
+  const db = admin.firestore();
+  const normalizedPhone = normalizeTwoWeeksPhone(phone);
+  const read = (ref) => ref.get();
+  const applications = db.collection("twoweeksApplications");
+  const values = Array.from(new Set([
+    normalizedPhone, formatKoreanPhone(normalizedPhone),
+    `+82${normalizedPhone.slice(1)}`, `82${normalizedPhone.slice(1)}`,
+  ]));
+  const fields = ["basic.phoneNormalized", "basic.phone", "phoneIdentityVerification.phone", "phoneNormalized", "phone"];
+  const phoneMatches = await Promise.all(fields.map((field) => applications.where(field, "in", values).get()));
+  const openMatches = phoneMatches.flatMap((snap) => snap.docs.filter((doc) => isOpenApplication(doc, applicationId)));
+  if (openMatches.some((doc) => currentApplicationPhone(doc.data()) === normalizedPhone)) {
+    throw duplicateApplicationError();
+  }
+  if (openMatches.length) throw duplicateApplicationError("identity");
+
+  const claims = identityClaimRefs({ phone: normalizedPhone, ciHash });
+  for (const ref of claims) await assertClaimAvailable(db, ref, applicationId, read);
+
+  if (await hasOpenLinkedApplication(db, verificationApplicationId, applicationId, read)) {
+    throw duplicateApplicationError("identity");
+  }
+  if (ciHash) {
+    const verifications = await db.collection("twoweeksIdentityVerifications").where("ciHash", "==", ciHash).get();
+    const linkedIds = new Set(verifications.docs.map((doc) => doc.data().applicationId).filter(Boolean));
+    for (const id of linkedIds) {
+      if (await hasOpenLinkedApplication(db, id, applicationId, read)) throw duplicateApplicationError("identity");
     }
   }
-
-  return null;
 }
 
-async function assertNoDuplicateApplication({ verified, phone, applicationId = "" }) {
-  if (verified?.isTestIdentity) return;
-
-  const byPhone = await findExistingApplicationByPhone(phone, applicationId);
-  if (byPhone) throw duplicateApplicationError();
-
-  const byCi = await findExistingApplicationByCiHash(verified?.data?.ciHash || "", applicationId);
-  if (byCi) throw new HttpsError(
-    "already-exists",
-    "동일한 본인인증 정보로 등록된 신청이 있습니다. 연락처를 변경한 이력이 있거나 신청현황에서 조회되지 않으면 고객센터에 문의해주세요."
-  );
-
-  // 신청서 번호만 수동 변경해도 등록 당시의 중복 방지 claim은 남아있을 수 있습니다.
-  // 이 경우 파일 업로드 전에 감지하고, claim을 삭제하거나 재가입 허용으로 우회하지 않습니다.
-  const refs = identityClaimRefs({ phone, ciHash: verified?.data?.ciHash || "" });
-  const snaps = await Promise.all(refs.map((ref) => ref.get()));
-  for (let index = 0; index < snaps.length; index += 1) {
-    if (!snaps[index].exists) continue;
-    const linkedApplicationId = String(snaps[index].data()?.applicationId || "").trim();
-    if (!linkedApplicationId || linkedApplicationId === applicationId) continue;
-    throw new HttpsError(
-      "already-exists",
-      index === 0
-        ? "기존 신청 연락처 기록이 남아 있습니다. 번호 변경 이력이 있거나 신청현황에서 조회되지 않으면 고객센터에 문의해주세요."
-        : "동일한 본인인증 정보로 등록된 신청이 있습니다. 연락처를 변경한 이력이 있거나 신청현황에서 조회되지 않으면 고객센터에 문의해주세요."
-    );
-  }
-}
+exports.assertNoDuplicateApplication = assertNoDuplicateApplication;
 
 function identityClaimRefs({ phone, ciHash }) {
-  const db = admin.firestore();
-  const refs = [
-    db.collection("twoweeksIdentityClaims").doc(`phone_${sha256(`phone:${onlyDigits(phone)}`)}`),
-  ];
-
-  if (ciHash) {
-    refs.push(db.collection("twoweeksIdentityClaims").doc(`ci_${String(ciHash).trim()}`));
-  }
-
+  const claims = admin.firestore().collection("twoweeksIdentityClaims");
+  const refs = [claims.doc(`phone_${sha256(`phone:${normalizeTwoWeeksPhone(phone)}`)}`)];
+  if (ciHash) refs.push(claims.doc(`ci_${String(ciHash).trim()}`));
   return refs;
 }
 
@@ -174,10 +172,16 @@ function assertOwnedStorageMeta(meta, prefix, label) {
   };
 }
 
-async function getVerifiedIdentity({ uid, verificationId, phone }) {
+async function getVerifiedIdentity({ uid, requestAuth, verificationId, phone, read = (ref) => ref.get() }) {
   const normalizedPhone = normalizeTwoWeeksPhone(phone);
   const normalizedVerificationId = String(verificationId || "").trim().slice(0, 120);
-  const isTestIdentity = isTwoWeeksTestPhone(normalizedPhone);
+  // 운영 DB의 QA 가입은 관리자가 발급한 번호 전용 Firebase 토큰만 인정합니다.
+  // 관리자의 실제 UID와 테스트 가입자의 UID가 섞이지 않도록 별도 계정을 사용합니다.
+  const isTestIdentity = isTwoWeeksTestPhone(normalizedPhone) ||
+    isAuthorizedTwoWeeksQaIdentity(requestAuth, normalizedPhone);
+  if (isReservedTwoWeeksTestPhone(normalizedPhone) && !isTestIdentity) {
+    throw new HttpsError("permission-denied", "테스트 가입 인증이 없습니다. 관리자 로그인 후 테스트 가입을 다시 시작해주세요.");
+  }
 
   if (!normalizedPhone) {
     throw new HttpsError("invalid-argument", "본인인증 연락처를 확인하지 못했습니다.");
@@ -202,7 +206,7 @@ async function getVerifiedIdentity({ uid, verificationId, phone }) {
   }
 
   const ref = admin.firestore().collection("twoweeksIdentityVerifications").doc(normalizedVerificationId);
-  const snap = await ref.get();
+  const snap = await read(ref);
 
   if (!snap.exists) {
     throw new HttpsError("failed-precondition", "본인인증 확인정보가 만료되었거나 존재하지 않습니다. 본인인증을 다시 진행해주세요.");
@@ -240,6 +244,42 @@ async function getVerifiedIdentity({ uid, verificationId, phone }) {
   };
 }
 
+// 관리자 전용 테스트 인증. 브라우저 상태를 믿지 않고 사전검사와 최종저장에서도
+// 동일한 관리자 권한을 재확인합니다. 단순히 QA 번호를 안다고 사용할 수 없습니다.
+exports.authorizeTwoWeeksAdminTestSignup = onCall(
+  { region: REGION },
+  async (request) => {
+    const uid = assertAuthenticated(request);
+    const phone = normalizeTwoWeeksPhone(request.data?.phone || "");
+    if (!isReservedTwoWeeksTestPhone(phone) || !(await isAdminUid(uid))) {
+      throw new HttpsError("permission-denied", "이 테스트 번호는 관리자 로그인 후 사용할 수 있습니다.");
+    }
+    const testUid = `twqa_${phone}`;
+    let customToken;
+    try {
+      customToken = await admin.auth().createCustomToken(testUid, {
+        twoweeksQa: true,
+        twoweeksQaPhone: phone,
+      });
+    } catch (error) {
+      console.error("[TwoWeeks QA] Firebase test token issuance failed", {
+        code: String(error?.code || "unknown"),
+        message: String(error?.message || "unknown"),
+      });
+      const code = String(error?.code || "");
+      const description = String(error?.message || "");
+      if (
+        /invalid-credential|insufficient-permission/i.test(code) ||
+        /signBlob|service account|metadata|credential|permission/i.test(description)
+      ) {
+        throw new HttpsError("failed-precondition", "QA 계정 토큰 서명 권한을 확인하지 못했습니다. Cloud Functions 실행 서비스 계정의 IAM signBlob 권한과 Firebase Admin SDK 설정을 확인해주세요.");
+      }
+      throw new HttpsError("internal", "테스트 계정 인증정보를 발급하지 못했습니다. Functions 로그의 [TwoWeeks QA] 오류를 확인해주세요.");
+    }
+    return { ok: true, phone, customToken };
+  }
+);
+
 exports.validateTwoWeeksApplicationSubmission = onCall(
   { region: REGION },
   async (request) => {
@@ -248,14 +288,16 @@ exports.validateTwoWeeksApplicationSubmission = onCall(
 
     const verified = await getVerifiedIdentity({
       uid,
+      requestAuth: request.auth,
       verificationId: payload.identityVerificationId,
       phone: payload.phone,
     });
 
     // 사진 업로드 전에 기존 가입 여부를 먼저 확인해 불필요한 업로드/중복 신청을 막는다.
     await assertNoDuplicateApplication({
-      verified,
-      phone: payload.phone,
+      phone: verified.phone,
+      ciHash: verified.data?.ciHash || "",
+      verificationApplicationId: verified.data?.applicationId,
     });
 
     return { ready: true };
@@ -274,7 +316,7 @@ exports.finalizeTwoWeeksApplicationSubmission = onCall(
       throw new HttpsError("invalid-argument", "신청 정보가 없습니다.");
     }
 
-    const basic = incoming.basic && typeof incoming.basic === "object" ? incoming.basic : {};
+    let basic = incoming.basic && typeof incoming.basic === "object" ? incoming.basic : {};
     // 필수 약관 동의는 화면 검증과 별도로 서버에서도 확인합니다.
     // 마케팅은 명시적으로 true일 때만 동의로 기록하며, 선택하지 않아도 가입됩니다.
     const incomingConsents = incoming.consents && typeof incoming.consents === "object" ? incoming.consents : {};
@@ -282,6 +324,8 @@ exports.finalizeTwoWeeksApplicationSubmission = onCall(
     if (!requiredConsentKeys.every((key) => incomingConsents[key] === true)) {
       throw new HttpsError("failed-precondition", "필수 약관에 동의한 뒤 신청해주세요.");
     }
+
+    assertRequiredApplicationFields(incoming);
 
     // 회원가입 화면의 필수 입력값을 서버에서도 재검증합니다.
     const height = Number(basic.height);
@@ -297,7 +341,8 @@ exports.finalizeTwoWeeksApplicationSubmission = onCall(
       ? incoming.phoneIdentityVerification
       : {};
     const phone = normalizeTwoWeeksPhone(basic.phoneNormalized || basic.phone || identityInput.phone || "");
-    const isTestIdentity = isTwoWeeksTestPhone(phone);
+    const isTestIdentity = isTwoWeeksTestPhone(phone) ||
+      isAuthorizedTwoWeeksQaIdentity(request.auth, phone);
 
     if (String(incoming.uid || "") !== uid) {
       throw new HttpsError("permission-denied", "신청자 인증정보가 일치하지 않습니다. 다시 시도해주세요.");
@@ -312,14 +357,36 @@ exports.finalizeTwoWeeksApplicationSubmission = onCall(
 
     const verified = await getVerifiedIdentity({
       uid,
+      requestAuth: request.auth,
       verificationId: identityInput.verificationId,
       phone,
     });
 
+    // 성별·성명·생년월일은 본인인증 서버 기록을 기준으로 저장합니다.
+    // 클라이언트 값과 예치금 정책에 서로 다른 성별이 반영되지 않게 합니다.
+    const verifiedGender = normalizeGender(verified.isTestIdentity ? basic.gender : verified.gender);
+    const birth = verified.isTestIdentity ? onlyDigits(basic.birthDate || identityInput.birth || "").slice(0, 8) : verified.birth;
+    if (!["male", "female"].includes(verifiedGender) || !/^\d{8}$/.test(birth)) {
+      throw new HttpsError("invalid-argument", "본인인증 성별과 생년월일을 확인해주세요.");
+    }
+    const birthYear = Number(birth.slice(0, 4));
+    const today = new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Seoul", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date()).replace(/-/g, "");
+    const age = Number(today.slice(0, 4)) - birthYear - (today.slice(4) < birth.slice(4) ? 1 : 0);
+    if (birthYear < 1900 || age < 18) throw new HttpsError("invalid-argument", "성인 신청자의 생년월일을 확인해주세요.");
+    if (verifiedGender === "male" && (birthYear < 1987 || birthYear > 1999)) {
+      throw new HttpsError("failed-precondition", "남성은 1987~1999년생만 신청할 수 있습니다.");
+    }
+    const introLength = Array.from(String(basic.introduction || "").trim()).length;
+    if (introLength < 20 || introLength > 80) {
+      throw new HttpsError("invalid-argument", "자기소개를 20~80자로 작성해주세요.");
+    }
+    basic = { ...basic, gender: verifiedGender, name: verified.name || compactText(basic.name, 80), birthYear, birthDate: birth, age, ageType: "full_age" };
+
     // preflight를 우회하거나 동시에 두 창에서 가입하더라도 서버 최종 저장 단계에서 다시 차단한다.
     await assertNoDuplicateApplication({
-      verified,
-      phone,
+      phone: verified.phone,
+      ciHash: verified.data?.ciHash || "",
+      verificationApplicationId: verified.data?.applicationId,
       applicationId,
     });
 
@@ -367,10 +434,6 @@ exports.finalizeTwoWeeksApplicationSubmission = onCall(
       throw new HttpsError("already-exists", "이미 사용 중인 신청 식별정보입니다. 다시 시도해주세요.");
     }
 
-    if (!verified.isTestIdentity && verified.data?.applicationId && verified.data.applicationId !== applicationId) {
-      throw new HttpsError("already-exists", "이 본인인증 정보로 이미 다른 신청이 생성되었습니다. 기존 신청현황을 확인해주세요.");
-    }
-
     const safeDashboardAccess = {
       method: "sms_otp",
       revoked: false,
@@ -416,6 +479,7 @@ exports.finalizeTwoWeeksApplicationSubmission = onCall(
       console.error("[TwoWeeks] marketing attribution resolution failed:", error);
       resolvedMarketing = {
         marketingAttribution: {
+          utm: sanitizeUtmAttribution(incoming.marketingAttributionInput?.utm),
           firstSource: "direct",
           firstCampaign: "",
           firstLandingAtClient: "",
@@ -438,7 +502,24 @@ exports.finalizeTwoWeeksApplicationSubmission = onCall(
     }
 
     const applicationData = {
-      ...incoming,
+      billingEnrollment: {version:POLICY_VERSION, source:"registration_20261125", recordedAt:admin.firestore.FieldValue.serverTimestamp()},
+      companyMatching: {status:"pending",inputKey:require("./twoWeeksCompanyPolicy").normalizeCompanyName(identityBlock.organizationName || "")},
+      communityProfile:require("./shared/twoWeeksExperience").storyProfile({required:incoming.communityProfile?.required,types:incoming.communityProfile?.types,priorities:incoming.communityProfile?.priorities,impressions:incoming.communityProfile?.impressions}),
+      schemaVersion: 4,
+      source: "twoweeks_mvp_web",
+      roundId: compactText(incoming.roundId, 80),
+      roundLabel: compactText(incoming.roundLabel, 80),
+      applicantAuthProvider: compactText(incoming.applicantAuthProvider, 40),
+      inquiryLinkClicked: false,
+      completedAtClient: compactText(incoming.completedAtClient, 80),
+      disclosurePolicySnapshot: {
+        proposalStage: `등록한 프로필 사진(최소 ${TWOWEEKS_MIN_PROFILE_PHOTOS}장)과 기본 정보 일부 공개`,
+        profilePhotoMinimum: TWOWEEKS_MIN_PROFILE_PHOTOS,
+        profilePhotoMaximum: TWOWEEKS_MAX_PROFILE_PHOTOS,
+        contactDisclosure: "소개팅 후 상호 연결 희망 시 공개",
+        identityDocumentDisclosure: "상대방에게 공개하지 않음",
+        organizationDisclosure: "회사명·학교명은 상대방에게 항상 비공개",
+      },
       ...resolvedMarketing,
       testMode: verified.isTestIdentity,
       uid,
@@ -467,6 +548,9 @@ exports.finalizeTwoWeeksApplicationSubmission = onCall(
       },
       matchingPreferences: {
         ...matchingInput,
+        // 종교·신념 관련 값은 일반 개인정보 동의와 별도 확인한 경우에만 저장.
+        // 구버전 가입 화면이 동의 필드를 보내지 않아도 정보는 자동으로 비워진다.
+        ...sanitizeReligionPreferences(matchingInput, incomingConsents),
         preferredAgeRange: matchingInput.preferredAgeRange && Number(matchingInput.preferredAgeRange.min) >= 18 && Number(matchingInput.preferredAgeRange.max) <= 80 && Number(matchingInput.preferredAgeRange.min) <= Number(matchingInput.preferredAgeRange.max)
           ? { min: Number(matchingInput.preferredAgeRange.min), max: Number(matchingInput.preferredAgeRange.max) }
           : null,
@@ -486,6 +570,7 @@ exports.finalizeTwoWeeksApplicationSubmission = onCall(
         noShowDeposit: true,
         falseInfo: true,
         marketing: incomingConsents.marketing === true,
+        religionSensitive: incomingConsents.religionSensitive === true,
         agreedAtClient: compactText(incomingConsents.agreedAtClient || "", 80),
         agreedAtServer: admin.firestore.FieldValue.serverTimestamp(),
       },
@@ -495,6 +580,12 @@ exports.finalizeTwoWeeksApplicationSubmission = onCall(
       submittedAt: admin.firestore.FieldValue.serverTimestamp(),
     };
 
+    const publicTextSource = {identity:applicationData.identity};
+    if ([applicationData.basic.introduction, applicationData.basic.nickname].some(text => redactText(text,[publicTextSource]) !== String(text || ""))) {
+      throw new HttpsError("invalid-argument", "닉네임·자기소개에서 정확한 회사·학교명과 연락처를 삭제해주세요.");
+    }
+    applicationData.consents.privacyVersion = "safe_matching_20261124";
+    applicationData.consents.profileDisclosureVersion = "private_org_v1";
     // 클라이언트가 관리자 전용 필드를 섞어 보내더라도 공개 신청서에는 저장하지 않는다.
     delete applicationData.adminMatchingMeta;
     delete applicationData.internalGrade;
@@ -511,31 +602,42 @@ exports.finalizeTwoWeeksApplicationSubmission = onCall(
       updatedAt: admin.firestore.FieldValue.serverTimestamp(),
     };
 
-    const claimRefs = verified.isTestIdentity
-      ? []
-      : identityClaimRefs({
-          phone: verified.phone,
-          ciHash: verified.data?.ciHash || "",
-        });
+    // QA 번호도 phone claim으로 동시 가입 중복을 막습니다.
+    // 관리자 테스트 가입 초기화에서는 해당 claim만 함께 정리합니다.
+    const claimRefs = identityClaimRefs({
+      phone: verified.phone,
+      ciHash: verified.isTestIdentity ? "" : (verified.data?.ciHash || ""),
+    });
 
-    await admin.firestore().runTransaction(async (transaction) => {
+    const db = admin.firestore();
+    const alreadyFinalized = await db.runTransaction(async (transaction) => {
       const applicationSnap = await transaction.get(applicationRef);
       if (applicationSnap.exists) {
         const existingData = applicationSnap.data() || {};
         if (String(existingData.uid || "") === uid) {
-          return;
+          return true;
         }
         throw new HttpsError("already-exists", "이미 사용 중인 신청 식별정보입니다. 다시 시도해주세요.");
       }
 
-      // 동일 번호/CI로 두 브라우저에서 동시에 가입을 눌러도 claim 문서가 최종 중복 생성을 막는다.
-      for (const claimRef of claimRefs) {
-        const claimSnap = await transaction.get(claimRef);
-        if (claimSnap.exists && String(claimSnap.data()?.applicationId || "") !== applicationId) {
-          throw duplicateApplicationError();
+      const read = (ref) => transaction.get(ref);
+      if (verified.ref) {
+        const fresh = await getVerifiedIdentity({
+          uid, requestAuth: request.auth, verificationId: verified.verificationId, phone, read,
+        });
+        if (fresh.data.ciHash !== verified.data.ciHash) {
+          throw new HttpsError("failed-precondition", "본인인증 정보가 변경되었어요. 본인인증을 다시 진행해주세요.");
+        }
+        if (await hasOpenLinkedApplication(db, fresh.data.applicationId, applicationId, read)) {
+          throw duplicateApplicationError("identity");
         }
       }
 
+      // Read both the claim and its linked application before replacing a stale claim.
+      // Concurrent signups conflict on the shared phone/CI document and retry this check.
+      for (const claimRef of claimRefs) await assertClaimAvailable(db, claimRef, applicationId, read);
+
+      transaction.delete(db.collection("twoweeksRegistrationDrafts").doc(uid));
       transaction.set(applicationRef, applicationData);
       transaction.set(privateRef, privateData);
 
@@ -557,12 +659,13 @@ exports.finalizeTwoWeeksApplicationSubmission = onCall(
           createdAt: admin.firestore.FieldValue.serverTimestamp(),
         });
       }
+      return false;
     });
 
     return {
       ok: true,
       applicationId,
-      alreadyFinalized: false,
+      alreadyFinalized,
       firestoreProjectId: String(process.env.GCLOUD_PROJECT || process.env.GCP_PROJECT || ""),
       referralStatus: resolvedMarketing.referral?.status || "none",
       gender: String(basic.gender || ""),

@@ -5,10 +5,10 @@ export default function TwoWeeksRegisterPage() {
   return (
     <>
       <Head>
-        <title>내 소개 준비하기 | 투윅스</title>
+        <title>무료 회원가입 · 소개받기 | 투윅스</title>
         <meta
           name="description"
-          content="한 화면에 한 가지씩 답하며 투윅스 소개 프로필을 준비하세요. 본인확인부터 실제 만남 조건까지 자동 저장됩니다."
+          content="만나기 편한 지역과 시간을 고르고, 본인확인 후 소개 프로필을 접수하세요. MBTI·관심사·상대 선호는 나중에 선택할 수 있어요."
         />
       </Head>
       <TwoWeeksRegister />

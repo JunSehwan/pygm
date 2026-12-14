@@ -6,7 +6,7 @@ export const TWOWEEKS_DECLINE_REASON_OPTIONS = [
   },
   {
     code: "basic_conditions",
-    label: "나이·거리·가능 시간 등 기본 조건이 맞지 않았어요",
+    label: "나이·거리·시간 등 기본 조건이 맞지 않았어요",
     adminLabel: "기본 조건",
   },
   {
@@ -21,7 +21,7 @@ export const TWOWEEKS_DECLINE_REASON_OPTIONS = [
   },
   {
     code: "personal_timing",
-    label: "개인 사정으로 지금은 만남을 진행하기 어려워요",
+    label: "개인 사정으로 지금은 만남이 어려워요",
     adminLabel: "개인 사정",
   },
   {

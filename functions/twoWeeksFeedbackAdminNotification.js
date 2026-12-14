@@ -5,6 +5,7 @@ const { onDocumentUpdated } = require("firebase-functions/v2/firestore");
 const logger = require("firebase-functions/logger");
 const { sendTwoWeeksAdminSms } = require("./twoWeeksAdminSms");
 const { getTwoWeeksFeedbacks } = require("./twoWeeksFeedbackPrivateStore");
+const { isReservedTwoWeeksTestPhone } = require("./twoWeeksTestAuth");
 
 if (!admin.apps.length) {
   admin.initializeApp();
@@ -87,6 +88,11 @@ function getDashboardUrl(application = {}) {
 async function sendCustomerLms({ application, message, subject = "투윅스 매칭 결과" }) {
   const phone = getPhone(application);
   if (!phone) return { status: "skipped", reason: "NO_PHONE" };
+  // Customer notifications for reserved QA accounts must not hit the real
+  // carrier. Preserve an auditable skipped result instead.
+  if (application?.testMode === true || application?.phoneIdentityVerification?.provider === "TEST_OTP" || isReservedTwoWeeksTestPhone(phone)) {
+    return { status: "skipped", reason: "QA_TEST_ACCOUNT" };
+  }
   const serviceId = process.env.NEXT_PUBLIC_NCP_SERVICE_ID;
   const accessKey = process.env.NEXT_PUBLIC_NCP_KEY;
   const secretKey = process.env.NEXT_PUBLIC_NCP_SECRET_KEY;
@@ -416,3 +422,6 @@ exports.notifyTwoWeeksFeedbackAdmin = onDocumentUpdated(
     return null;
   }
 );
+
+// Pure/side-effect-free QA notification guard coverage; not a Firebase entrypoint.
+exports.__test = { sendCustomerLms };

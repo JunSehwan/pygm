@@ -59,14 +59,14 @@ export default function PrivacyPolicyPage() {
         <InfoLine label="시행일" value={LEGAL_META.effectiveDate} />
         <InfoLine
           label="문의 이메일"
-          value={LEGAL_META.privacyOfficerEmail}
+          value={LEGAL_META.email}
         />
       </LegalSectionCard>
 
       <LegalSectionCard title="1. 개인정보의 처리 목적">
         <PolicyBullet text="회원 가입 및 본인 식별, 계정 관리" />
         <PolicyBullet text="프로필 등록, 매칭, 차밍카드 및 서비스 기능 제공" />
-        <PolicyBullet text="유료 결제 처리, 주문 내역 관리, 투윅스 예치금 반환 및 민원 처리" />
+        <PolicyBullet text="유료 결제·미사용 이용료·혜택 승인 이력 관리, 만남 보증금 입금·차감·반환, 분쟁·민원 처리" />
         <PolicyBullet text="부정 이용 방지, 서비스 보안 유지, 운영 정책 집행" />
         <PolicyBullet text="고객문의 응대, 공지사항 전달, 분쟁 해결" />
         <PolicyBullet text="서비스 품질 개선, 접속 통계 분석, 장애 대응" />
@@ -82,13 +82,13 @@ export default function PrivacyPolicyPage() {
         <p>
           프로필 사진, 성별, 생년월일, 거주지역, 활동지역, 근무지역, 직업,
           학력, 키, 취미, 관심사, MBTI, 연애성향, 가치관 설문 응답, 자기소개,
-          차밍카드 작성 및 답변 내용
+          차밍카드 작성 및 답변 내용, 투윅스 만남 가능 시간대·상대 선호 조건·결혼 및 자녀 계획·종교와 종교 선호·흡연과 음주 여부·소개 수락 및 거절·만남 일정·후기
         </p>
 
         <p className="pt-2 font-semibold text-slate-800">다. 본인확인 및 인증</p>
         <p>
-          휴대전화번호, 이름, 생년월일, 성별, 내/외국인 정보, 본인확인 결과값,
-          CI(연계정보·본인 식별 및 중복가입 방지를 위한 식별값), 인증수단 또는
+          휴대전화번호, 이름, 생년월일, 성별, 내/외국인 정보(인증기관이 제공하는 경우), 본인확인 결과값,
+          CI(연계정보), DI(중복가입확인정보, 제공되는 경우), 인증수단 또는
           본인확인기관에 따라 제공되는 기타 본인확인 정보, 재직 또는 추가 인증을 위해
           회원이 제출한 정보 및 이미지
         </p>
@@ -96,7 +96,7 @@ export default function PrivacyPolicyPage() {
         <p className="pt-2 font-semibold text-slate-800">라. 결제 및 환불</p>
         <p>
           주문번호, 결제수단 정보, 결제 내역, 구매 상품, 환불 처리 내역,
-          투윅스 예치금 반환 요청 시 은행명·계좌번호·예금주 정보
+          투윅스 만남 이용료 결제·이월·면제 이력, 별도 플랫폼 결제 확인을 위한 주문번호·관리자 승인 기록, 만남 보증금의 입금·잔액·차감·환급 이력, 반환 요청 시 은행명·계좌번호·예금주 정보
         </p>
 
         <p className="pt-2 font-semibold text-slate-800">마. 고객문의</p>
@@ -106,6 +106,21 @@ export default function PrivacyPolicyPage() {
         <p>
           접속 IP, 기기 정보, 브라우저 정보, OS 정보, 접속 로그, 쿠키,
           서비스 이용 기록, 접속 일시, 오류 기록
+        </p>
+        <p className="pt-2 font-semibold text-slate-800">사. 투윅스 신청·운영 이력</p>
+        <p>활동지역·가능시간, 선호 연령대·직업군·스타일, 연락처 공개 동의, 매칭 추천점수·추천 사유, 매칭 제안·수락·거절, 일정·장소 조율, 현장사진·도착 알림·현장 소통 기록, 참석 및 비공개 피드백, 신고·제재 이력, 추천인 이름·연락처 끝 네 자리(입력 시), 유입경로, 신청·승인·알림 기록</p>
+      </LegalSectionCard>
+
+      <LegalSectionCard title="민감정보의 별도 처리">
+        <p>
+          종교 및 상대 종교 선호는 선택사항이며, 일반 개인정보 수집·이용 동의와
+          별도로 동의한 경우에만 매칭·프로필 검토에 활용합니다. 별도로 동의하지
+          않은 신규 회원의 해당 정보는 저장하지 않습니다. 동의하지 않아도 가입과
+          일반적인 매칭 서비스를 이용할 수 있습니다.
+        </p>
+        <p>
+          과거 가입자가 제공한 정보의 열람·정정·삭제 및 동의 철회는 개인정보
+          보호책임자에게 요청할 수 있습니다.
         </p>
       </LegalSectionCard>
 
@@ -134,10 +149,12 @@ export default function PrivacyPolicyPage() {
 
       <LegalSectionCard title="4. 개인정보의 제3자 제공">
         <p>
-          회사는 원칙적으로 회원의 개인정보를 외부에 제공하지 않습니다.
+          회사는 회원 간 만남 제안을 위해 아래 범위의 프로필을 상대 회원에게 표시하며, 그 외에는 원칙적으로 개인정보를 외부에 제공하지 않습니다.
         </p>
         <p>
-          다음의 경우에 한하여 관련 법령에 따라 개인정보를 제공할 수 있습니다.
+          투윅스 소개 상대 회원에게는 제안 단계에 대표 사진 및 제한된 프로필 정보(나이·키·직업군·활동지역·가능 일정·자기소개 등)와 운영자가 검토한 추천 사유가 표시될 수 있습니다. 양측의 의사 확인과 만남 진행 단계에 따라 추가 정보가 표시될 수 있고, 만남 당일 현장사진과 자리 안내는 해당 만남 상대방에게 표시될 수 있습니다. 연락처는 만남 이후 양쪽이 공개에 동의한 경우에만 제공됩니다. 소개가 종료되면 서비스 화면에서의 접근이 제한되며, 관계 법령상 보존 의무 및 분쟁 대응 기록은 별도로 관리합니다.
+        </p>
+        <p>그 밖에는 다음의 경우에 한하여 관련 법령에 따라 제공할 수 있습니다.
         </p>
 
         <div className="space-y-2 pt-1">
@@ -182,8 +199,9 @@ export default function PrivacyPolicyPage() {
         </p>
 
         <div className="space-y-2 pt-1">
-          <PolicyBullet text="클라우드 인프라, 데이터베이스, 인증, 파일 저장 등 서비스 운영 업무" />
-          <PolicyBullet text="문자 또는 알림 발송 업무" />
+          <PolicyBullet text="Google(Firebase): 회원 인증, 데이터베이스, 프로필 사진 저장, 서버 기능 등 서비스 인프라 운영(사용 중인 프로젝트 구성 기준)" />
+          <PolicyBullet text="네이버클라우드: 가입·매칭·일정 및 운영 안내 문자 발송(Ncloud 연동 코드 기준)" />
+          <PolicyBullet text="Google Analytics 등 실제 활성화된 분석 도구: 방문·이용 통계(운영 설정에 따른 활용 범위 확인 필요)" />
         </div>
 
         <p className="pt-3 text-[13px] leading-6 text-slate-600">
@@ -255,9 +273,7 @@ export default function PrivacyPolicyPage() {
 
       <LegalSectionCard title="10. 국외 이전에 관한 사항">
         <p>
-          회사가 국외 사업자의 클라우드 또는 솔루션을 사용하는 경우, 관련 법령
-          및 운영 현황에 따라 이전 항목, 이전 국가, 이전 일시 및 방법, 이전받는
-          자와 보유기간을 본 방침에 반영합니다.
+          회사는 Google Firebase 등 클라우드 서비스를 사용합니다. 개인정보의 국외 이전이 발생하는 경우 관련 법령에 따라 이전 국가, 수령자, 처리 항목, 목적, 이전 시기·방법, 보유기간 및 거부 방법을 고지합니다. 실제 서비스에서 적용되는 이전 범위는 클라우드 서비스 설정과 계약 내용을 기준으로 합니다.
         </p>
         {/* <div className="rounded-md border border-amber-200 bg-amber-50 px-3 py-3 text-[13px] leading-5 text-amber-800">
           Firebase 또는 해외 SaaS를 실제 사용 중이면 이 조항에 국가명,
@@ -275,11 +291,11 @@ export default function PrivacyPolicyPage() {
       <LegalSectionCard title="12. 개인정보 보호책임자 및 문의처">
         <InfoLine
           label="책임자"
-          value={LEGAL_META.privacyOfficerName}
+          value={LEGAL_META.representativeName}
         />
         <InfoLine
           label="이메일"
-          value={LEGAL_META.privacyOfficerEmail}
+          value={LEGAL_META.email}
         />
         {/* <InfoLine
           label="대표 연락처"

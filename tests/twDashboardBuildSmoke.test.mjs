@@ -31,7 +31,8 @@ test("profile edit JSX uses valid quoted prop and template style expression", ()
 test("hosting keeps automatic build and has an explicit dashboard export rewrite", () => {
   const firebase = JSON.parse(read("firebase.json"));
   const config = read("next.config.js");
-  assert.deepEqual(firebase.hosting.predeploy, ["npm run build"]);
+  assert.ok(firebase.hosting.predeploy.includes("npm run build"));
+  assert.ok(firebase.hosting.predeploy.includes("node scripts/checkSafetyRelease.cjs"));
   assert.equal(firebase.hosting.public, "out");
   assert.match(config, /output:\s*["']export["']/);
   assert.ok(firebase.hosting.rewrites.some(item => item.source === "/2weeks/proposal/dashboard" && item.destination === "/2weeks/proposal/dashboard.html"));

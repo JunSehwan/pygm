@@ -7,9 +7,11 @@ export default function ApplicationsTab({
   applications,
   selectedApplication,
   setSelectedApplication,
+  onNavigate,
   onUpdate,
   onUpdateAdminMatchingMeta,
   onApproveWithSms,
+  onApproveQa,
   onCompleteWithSms,
   onSendIncompleteSms,
   onSendInitialDepositReminder,
@@ -63,7 +65,7 @@ export default function ApplicationsTab({
       <div className="grid gap-4">
         <Section
           title="신청자 목록"
-          desc="신규 회원은 프로필 사진 최소 3장, 입금 확인과 운영자 검토가 끝나면 매칭보드로 보냅니다. 기존 승인 1~2장 회원은 그대로 진행할 수 있습니다."
+          desc="신규 회원은 프로필 사진 최소 3장과 운영자 프로필 승인이 완료되면 선입금 없이 매칭보드로 보냅니다. 기존 승인 1~2장 회원은 그대로 진행할 수 있습니다."
           action={
             <div className="flex flex-wrap gap-2">
               <ActionButton
@@ -100,9 +102,11 @@ export default function ApplicationsTab({
         open={modalOpen}
         application={selectedApplication}
         onClose={() => setModalOpen(false)}
+        onNavigate={(tab) => { setModalOpen(false); onNavigate?.(tab); }}
         onUpdate={onUpdate}
         onUpdateAdminMatchingMeta={onUpdateAdminMatchingMeta}
         onApproveWithSms={onApproveWithSms}
+        onApproveQa={onApproveQa}
         onCompleteWithSms={onCompleteWithSms}
         onSendIncompleteSms={onSendIncompleteSms}
         onSendInitialDepositReminder={onSendInitialDepositReminder}

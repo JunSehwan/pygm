@@ -1,3 +1,4 @@
+import experiencePolicy from "../../functions/shared/twoWeeksExperience";
 import {
   addDoc,
   arrayUnion,
@@ -19,6 +20,7 @@ import {
 import { db, sendLms } from "firebaseConfig";
 import { getFunctions, httpsCallable } from "firebase/functions";
 import { makeDummyApplication } from "./dummyData";
+import qaReplayPolicy from "../../lib/twoWeeksQaReplayPolicy";
 import {
   getApplicationName,
   getApplicationSortValue,
@@ -28,6 +30,7 @@ import {
   getPairScore,
   getUnacknowledgedMatchingConflicts,
   getRoundId,
+  getScheduleReminderTargetIds,
   getTimestampMs,
   getApplicationCompletionBlockReason,
   getMatchingAvailabilityBlockReason,
@@ -45,6 +48,7 @@ import {
 } from "./utils";
 import { TWOWEEKS_MIN_PROFILE_PHOTOS } from "../TwoWeeksShared/profilePhotoPolicy";
 import { DEFAULT_ROUND_ID, DEFAULT_ROUND_LABEL } from "./constants";
+import { isMatchingDepositEligible } from "../TwoWeeksShared/matchingDepositPolicy";
 import {
   TWOWEEKS_DEPOSIT_BANK,
   getDepositBalance,
@@ -63,9 +67,10 @@ import {
   TWOWEEKS_SCHEDULE_TOTAL_DUE_HOURS,
   addScheduleHoursClient,
   buildTwoWeeksSchedulePolicy,
-  isValidTwoWeeksSchedulePolicy,
+  getScheduleStageDueAtClient,
 } from "../TwoWeeksShared/schedulePolicy";
 
+const { getQaReplayParticipantId, isMarkedQaApplication } = qaReplayPolicy;
 const RESPONSE_DUE_DAYS = 2;
 const DEFAULT_ADMIN_MATCHING_RATING = 3;
 const INITIAL_MATCHING_STATUSES = new Set(["", "not_ready", "not_started"]);
@@ -141,7 +146,7 @@ function getMatchingPoolActivationPatch(current = {}, patch = {}) {
   if (!isFullyApprovedApplication(next)) return {};
   if (!isIdentityVerifiedApplication(next)) return {};
   if (!hasMatchingEligibleProfilePhotos(next)) return {};
-  if (!isDepositConfirmed(next)) return {};
+  if (!isMatchingDepositEligible(next.deposit || {},next)) return {};
   if (isMatchingRestricted(next)) return {};
 
   return {
@@ -234,6 +239,9 @@ function buildCandidatePreviewForViewer(candidate = {}) {
     },
     identity: {
       jobCategory: identity.jobCategory || "",
+      companyScale: identity.companyScale || "",
+      educationLevel: identity.educationLevel || "",
+      schoolName: "", // 학교/회사명은 양쪽 수락 전 비공개
       organizationName: "",
       representativePhoto: buildProposalVisiblePhoto(identity.representativePhoto),
       additionalPhotos: Array.isArray(identity.additionalPhotos)
@@ -241,11 +249,15 @@ function buildCandidatePreviewForViewer(candidate = {}) {
         : [],
       verificationDocument: null,
     },
+    profileTraits: {
+      mbti: candidate.profileTraits?.mbti || "",
+      interests: Array.isArray(candidate.profileTraits?.interests) ? candidate.profileTraits.interests.slice(0, 10) : [],
+    },
     matchingPreferences: {
       marriagePlan: matchingPreferences.marriagePlan || "",
       childrenPlan: matchingPreferences.childrenPlan || "",
-      religion: matchingPreferences.religion || "",
-      religionPreference: matchingPreferences.religionPreference || "",
+      religion: candidate?.consents?.religionSensitive === true ? matchingPreferences.religion || "" : "",
+      religionPreference: candidate?.consents?.religionSensitive === true ? matchingPreferences.religionPreference || "" : "",
       smoking: matchingPreferences.smoking || "",
       smokingPreference: matchingPreferences.smokingPreference || "",
       drinkingFrequency: matchingPreferences.drinkingFrequency || "",
@@ -255,6 +267,8 @@ function buildCandidatePreviewForViewer(candidate = {}) {
       originalPhotoRedacted: false,
       sanitizedForDashboard: true,
       source: "match_candidate_preview_clear_v1",
+      religionConsentVerified: candidate?.consents?.religionSensitive === true,
+      profileDetailsVersion: "v2",
     },
   };
 }
@@ -275,6 +289,18 @@ const DEFAULT_CAFE_CANDIDATES = [
   ["영등포구", "테디뵈르하우스 더현대서울점", "여의도", "더현대서울 내 위치 · 찾기 쉬움", "테디뵈르하우스 더현대서울점"],
   ["영등포구", "킵댓 여의도점", "여의도", "여의도 로스터리 카페 · 데이트 후보", "킵댓 여의도점"],
   ["영등포구", "커피빈 현대자동차여의도점", "여의도", "체인형 안정성 · 여의도 접근성", "커피빈 현대자동차여의도점"],
+  ["강남구", "제이콥스라운지커피", "논현로 660", "넓은 좌석·조용하다는 후기 · 실제 영업 및 대화 가능 여부 확인 필요", "제이콥스라운지커피 강남"],
+  ["강남구", "이디야커피랩", "논현로", "2층 대형 매장 후보 · 주말 혼잡 확인 필요", "이디야커피랩 강남"],
+  ["강남구", "카페 더 나인", "강남역", "복층 좌석·접근성 · 좌석 소음 확인 필요", "카페 더 나인 강남역"],
+  ["서초구", "헬무트커피로스터스", "방배천로6길", "넓은 매장이라는 후기 · 시간대별 좌석 확인 필요", "헬무트커피로스터스 방배"],
+  ["서초구", "비엔나커피하우스 방배점", "방배로 126", "대화 가능한 조용한 분위기 후보 · 영업 확인 필요", "비엔나커피하우스 방배점"],
+  ["관악구", "카페보니또 사당점", "남부순환로 2032", "매장이 넓고 조용하다는 후기 · 역 접근 확인 필요", "카페보니또 사당점"],
+  ["관악구", "할리스 신림점", "신림로 353-1", "복수 층 좌석 · 대화 가능 여부 확인 필요", "할리스 신림점"],
+  ["영등포구", "스타벅스 여의도역R점", "여의도역", "복층 공간 후보 · 혼잡 및 좌석 간격 확인 필요", "스타벅스 여의도역R점"],
+  ["동작구", "카페 레인보우", "상도역 · 상도로38길", "70석 규모 소개 · 자리 간격과 영업시간 확인 필요", "카페 레인보우 동작구 상도"],
+  ["동작구", "페니힐스 커피스테이션", "사당역 · 동작대로1길 10-14", "복층 좌석 · 오후 혼잡도 확인 필요", "페니힐스 커피스테이션 사당"],
+  ["영등포구", "카페드람브르 영등포점", "영등포역 · 경인로 867", "넓은 테이블·여유 있는 배치 후기 · 운영 확인 필요", "카페드람브르 영등포점"],
+  ["영등포구", "할리스 당산역점", "당산역 · 당산로 219", "복층 대형 좌석 · 피크타임 혼잡 확인 필요", "할리스 당산역점"],
 ].map(([area, name, station, reason, mapQuery], index) => ({
   area,
   name,
@@ -282,7 +308,7 @@ const DEFAULT_CAFE_CANDIDATES = [
   reason,
   mapQuery,
   mapUrl: `https://map.naver.com/p/search/${encodeURIComponent(mapQuery)}`,
-  status: "active",
+  status: index < 15 ? "active" : "paused", // 신규 현장 미확인 카페는 운영자 승인 전 비노출
   verificationStatus: "needs_check",
   sortOrder: index + 1,
 }));
@@ -352,7 +378,7 @@ export function subscribeTwoWeeksAdminData({ onApplications, onResponses, onMatc
     collection(db, "twoweeksApplications"),
     (snapshot) => {
       latestApplications = snapshot.docs
-        .map((item) => ({ id: item.id, ...item.data() }))
+        .map((item) => ({ ...item.data(), id: item.id }))
         .sort((a, b) => getApplicationSortValue(b) - getApplicationSortValue(a));
 
       emitApplications();
@@ -368,7 +394,7 @@ export function subscribeTwoWeeksAdminData({ onApplications, onResponses, onMatc
     collection(db, "twoweeksApplicationPrivate"),
     (snapshot) => {
       privateApplicationsByApplicationId = new Map(
-        snapshot.docs.map((item) => [item.id, { id: item.id, ...item.data() }])
+        snapshot.docs.map((item) => [item.id, { ...item.data(), id: item.id }])
       );
       emitApplications();
     },
@@ -385,7 +411,7 @@ export function subscribeTwoWeeksAdminData({ onApplications, onResponses, onMatc
     collection(db, "twoweeksApplicationAdminMeta"),
     (snapshot) => {
       adminMetaByApplicationId = new Map(
-        snapshot.docs.map((item) => [item.id, { id: item.id, ...item.data() }])
+        snapshot.docs.map((item) => [item.id, { ...item.data(), id: item.id }])
       );
       emitApplications();
     },
@@ -402,7 +428,7 @@ export function subscribeTwoWeeksAdminData({ onApplications, onResponses, onMatc
     collection(db, "twoweeksDepositRefundPrivate"),
     (snapshot) => {
       privateRefundsByApplicationId = new Map(
-        snapshot.docs.map((item) => [item.id, { id: item.id, ...item.data() }])
+        snapshot.docs.map((item) => [item.id, { ...item.data(), id: item.id }])
       );
       emitApplications();
     },
@@ -418,7 +444,7 @@ export function subscribeTwoWeeksAdminData({ onApplications, onResponses, onMatc
     collection(db, "twoweeksProposalResponses"),
     (snapshot) => {
       const rows = snapshot.docs
-        .map((item) => ({ id: item.id, ...item.data() }))
+        .map((item) => ({ ...item.data(), id: item.id }))
         .sort((a, b) => getTimestampMs(b.respondedAt || b.createdAt) - getTimestampMs(a.respondedAt || a.createdAt));
 
       onResponses(rows);
@@ -433,7 +459,7 @@ export function subscribeTwoWeeksAdminData({ onApplications, onResponses, onMatc
     collection(db, "twoweeksMatches"),
     (snapshot) => {
       latestMatches = snapshot.docs
-        .map((item) => ({ id: item.id, ...item.data() }))
+        .map((item) => ({ ...item.data(), id: item.id }))
         .sort((a, b) => getTimestampMs(b.updatedAt || b.createdAt) - getTimestampMs(a.updatedAt || a.createdAt));
       emitMatches();
     },
@@ -461,7 +487,7 @@ export function subscribeTwoWeeksAdminData({ onApplications, onResponses, onMatc
     collection(db, "twoweeksProposalDeclineReasons"),
     (snapshot) => {
       const rows = snapshot.docs
-        .map((item) => ({ id: item.id, ...item.data() }))
+        .map((item) => ({ ...item.data(), id: item.id }))
         .sort((a, b) => getTimestampMs(b.updatedAt || b.createdAt) - getTimestampMs(a.updatedAt || a.createdAt));
 
       if (typeof onDeclineReasons === "function") onDeclineReasons(rows);
@@ -655,7 +681,7 @@ export async function updateTwoWeeksApplication(applicationId, patch) {
       }
       if (!isFullyApprovedApplication(current)) throw new Error("프로필 승인 상태를 먼저 확인해주세요.");
       if (!isIdentityVerifiedApplication(current)) throw new Error("본인인증을 먼저 완료해주세요.");
-      if (!isDepositConfirmed(current)) throw new Error("예치금 잔액 또는 상태를 먼저 정상화해주세요.");
+      if (!isMatchingDepositEligible(current.deposit || {},current)) throw new Error("기존 차감으로 인한 보증금 보충 상태를 확인해주세요.");
 
       const proposalStatus = String(current.currentProposal?.status || current.currentProposal?.response || "");
       const hasActiveProposal = Boolean(current.currentProposal?.candidateApplicationId) &&
@@ -955,30 +981,6 @@ function buildDepositTopUpMessage(application = {}, requiredAmount = 0) {
   ].join(String.fromCharCode(10));
 }
 
-function buildInitialDepositReminderMessage(application = {}, requiredAmount = 0) {
-  const basic = getBasic(application);
-  const name = basic.name || basic.nickname || "신청자";
-  const deposit = application?.deposit || {};
-  const requiredBalance = getDepositRequiredBalance(deposit);
-  const balance = getDepositBalance(deposit);
-  const dashboardUrl = getDashboardUrl(application);
-
-  return [
-    deposit.requestStage === "later" ? "[투윅스] 만남보증금 안내" : "[투윅스] 예치금 입금 재안내",
-    `${name}님, 프로필 검토가 완료되어 만남보증금 입금을 안내드립니다.`,
-    `매칭 참여를 위해 예치금 잔액 ${requiredBalance.toLocaleString()}원이 충족되어야 합니다.`,
-    "",
-    `현재 확인 잔액: ${balance.toLocaleString()}원`,
-    `입금 필요액: ${Number(requiredAmount || 0).toLocaleString()}원`,
-    `입금계좌: ${TWOWEEKS_DEPOSIT_BANK.bankName} ${TWOWEEKS_DEPOSIT_BANK.accountNumber} ${TWOWEEKS_DEPOSIT_BANK.accountHolder}`,
-    "",
-    "입금 확인 전에는 매칭 대상에 포함되지 않습니다.",
-    "",
-    "신청 현황 확인:",
-    dashboardUrl,
-  ].join(String.fromCharCode(10));
-}
-
 function buildDepositTopUpConfirmedMessage(application = {}, amount = 0) {
   const basic = getBasic(application);
   const name = basic.name || basic.nickname || "신청자";
@@ -1076,36 +1078,20 @@ export async function sendInitialDepositReminderSms(application = {}, adminUid =
   const snap = await getDoc(ref);
   const freshApplication = snap.exists() ? { id: snap.id, ...snap.data() } : application;
   const deposit = freshApplication.deposit || {};
-  const depositStatus = String(deposit.status || "");
-
-  if (!isActiveApplication(freshApplication) || !isFullyApprovedApplication(freshApplication)) {
-    throw new Error("프로필 승인 완료 회원에게만 예치금 재안내를 보낼 수 있습니다.");
+  const matchId = String(freshApplication.currentProposal?.matchId || "");
+  const linkedMatch = matchId ? await getDoc(doc(db, "twoweeksMatches", matchId)) : null;
+  const match = linkedMatch?.data();
+  const entry = match?.paymentGate?.members?.[freshApplication.id];
+  if (match?.scheduleStatus !== "deposit_pending" || match.paymentGate?.phase !== "before_schedule" ||
+      !["pending", "reported"].includes(entry?.status) || !(Number(entry.amountDue) > 0)) {
+    throw new Error("현재 매칭에서 추가 입금이 필요한 회원에게 재안내할 수 있습니다.");
   }
-  if (!isIdentityVerifiedApplication(freshApplication)) {
-    throw new Error("본인인증 완료 회원에게만 예치금 재안내를 보낼 수 있습니다.");
-  }
-  if (!hasMatchingEligibleProfilePhotos(freshApplication)) {
-    throw new Error(`프로필 사진 최소 ${TWOWEEKS_MIN_PROFILE_PHOTOS}장 보완 후 예치금 재안내를 보낼 수 있습니다. 기존 승인 1~2장 회원은 예외입니다.`);
-  }
-  if (["refund_requested", "refunded", "withdrawn_no_balance"].includes(depositStatus)) {
-    throw new Error("탈퇴 또는 예치금 반환 처리 중인 회원에게는 재안내를 보낼 수 없습니다.");
-  }
-  if (depositStatus === "topup_required" || deposit.noShowResolution === "deducted_top_up_required") {
-    throw new Error("이 회원은 최초 예치가 아니라 추가 예치 안내 대상입니다.");
-  }
-
-  const requiredBalance = getDepositRequiredBalance(deposit);
-  const balance = getDepositBalance(deposit);
-  const requiredAmount = Math.max(0, requiredBalance - balance);
-  if (["confirmed", "waived"].includes(depositStatus) || requiredAmount <= 0) {
-    throw new Error("이미 기준 예치금이 충족된 회원입니다.");
-  }
-
-  const sms = await sendDepositMessage(
-    freshApplication,
-    buildInitialDepositReminderMessage(freshApplication, requiredAmount),
-    "투윅스 예치금 재안내"
-  );
+  const resend = httpsCallable(getFunctions(undefined, "asia-northeast3"), "manageTwoWeeksMeetingDeposit");
+  const result = await resend({ action: "resend_notice", matchId, applicationId: freshApplication.id });
+  const sms = result.data?.notices?.find((notice) => notice.applicationId === freshApplication.id) ||
+    { status: "skipped", reason: "NO_DELIVERY_RESULT" };
+  const requiredAmount = Number(entry.amountDue);
+  const requiredBalance = Number(entry.requiredBalance || 0);
   const nowClient = new Date().toISOString();
   const sent = sms.status === "sent";
   const patch = {
@@ -1118,9 +1104,6 @@ export async function sendInitialDepositReminderSms(application = {}, adminUid =
   };
 
   if (sent) {
-    // 신규 가입자가 처음 안내 문자를 받은 순간부터 입금 요청 상태로 전환
-    patch["deposit.requestStage"] = "requested";
-    patch["deposit.requestedAtClient"] = deposit.requestedAtClient || nowClient;
     patch["deposit.initialReminderSentCount"] = increment(1);
     patch["deposit.initialReminderLastSentAt"] = serverTimestamp();
     patch["deposit.initialReminderLastSentAtClient"] = nowClient;
@@ -1143,6 +1126,12 @@ export async function confirmDepositTopUp(application = {}, adminUid = "") {
   const ref = doc(db, "twoweeksApplications", application.id);
   const snap = await getDoc(ref);
   const freshApplication = snap.exists() ? { id: snap.id, ...snap.data() } : application;
+  if (freshApplication.currentProposal?.matchId) {
+    const activeSnap = await getDoc(doc(db,"twoweeksMatches",freshApplication.currentProposal.matchId));
+    if (activeSnap.exists() && !["completed","declined","cancelled","canceled","failed","expired"].includes(activeSnap.data()?.status)) {
+      throw new Error("진행 중인 소개가 있습니다. 보증금 승인은 관리자 일정관리에서 처리해주세요.");
+    }
+  }
   const profilePhotosReady = hasMatchingEligibleProfilePhotos(freshApplication);
   const deposit = freshApplication.deposit || {};
   const requiredBalance = getDepositRequiredBalance(deposit);
@@ -1247,79 +1236,32 @@ function getDashboardUrl(application = {}) {
   return `${getSiteOrigin()}/2weeks/proposal/dashboard`;
 }
 
-function buildApprovalMessage(application = {}, amountOverride = null) {
+const AFTER_MUTUAL_ACCEPTANCE_LINE = "두 분이 소개를 수락하면 일정 조율 전에 이번 만남에 적용되는 이용료와 보증금을 안내드립니다.";
+
+function buildApprovalMessage(application = {}) {
   const basic = getBasic(application);
   const name = basic.name || basic.nickname || "신청자";
   const dashboardUrl = getDashboardUrl(application);
-  const requiredBalance = resolveDepositAmount(application, amountOverride);
-  const policy = getDepositDeductionPolicy(requiredBalance);
-
-  // 가입 심사 승인과 실제 수납 요청은 별도 단계입니다.
-  if (requiredBalance > 0 && application?.deposit?.requestStage === "later") {
-    return [
-      "[투윅스] 프로필 검토 완료 안내",
-      `${name}님, 작성하신 프로필 검토가 완료되었습니다.`,
-      "만남보증금은 필요한 시점에 별도로 안내드릴게요. 아직 입금하지 않으셔도 됩니다.",
-      "",
-      "신청현황 확인:",
-      dashboardUrl,
-      "휴대폰 번호로 인증번호 6자리를 받아 조회해주세요.",
-    ].join(String.fromCharCode(10));
-  }
-
-  if (requiredBalance === 0) {
-    return [
-      "[투윅스] 신청이 승인되었습니다.",
-      `${name}님, 안녕하세요. 투윅스입니다.`,
-      "프로필 검토와 예치금 면제 처리가 완료되어 매칭 가능 상태로 등록되었습니다.",
-      "",
-      "프로필 검토 후 매칭 가능 순서에 따라 안내드리고 있습니다.",
-      "적합한 매칭이 가능한 경우 순차적으로 안내드리겠습니다.",
-      "",
-      "신청현황 확인:",
-      dashboardUrl,
-    ].join(String.fromCharCode(10));
-  }
-
   return [
-    "[투윅스] 신청이 승인되었습니다.",
-    `${name}님, 투윅스 신청 검토가 완료되었습니다.`,
-    "",
-    "매칭 진행을 위해 예치금 입금 확인이 필요합니다.",
-    `예치금: ${requiredBalance.toLocaleString()}원`,
-    "입금계좌: 하나은행 112-891138-99107 전세환",
-    "",
-    "정상 참여 시 예치금은 반환받거나 다음 회차 예치금으로 유지할 수 있습니다.",
-    `양쪽 수락 후 취소 시점에 따라 ${policy.afterMutualAcceptBeforeScheduleConfirmed.amount.toLocaleString()}원·${policy.afterScheduleConfirmedUntilDayBefore.amount.toLocaleString()}원·${policy.sameDayCancel.amount.toLocaleString()}원이 차감되며, 당일 취소와 노쇼는 설정된 예치금 전액이 차감됩니다.`,
-    "차감 후 부족분은 다음 매칭 전 추가 예치가 필요합니다.",
-    "",
-    "프로필 검토 후 매칭 가능 순서에 따라 안내드리고 있습니다.",
-    "적합한 매칭이 가능한 경우 순차적으로 안내드리겠습니다.",
+    "[투윅스] 프로필 검토 완료 안내",
+    `${name}님, 작성하신 프로필이 승인되었습니다.`,
+    AFTER_MUTUAL_ACCEPTANCE_LINE,
+    "소개가 가능한 경우 연락드릴게요.",
     "",
     "신청현황 확인:",
     dashboardUrl,
   ].join(String.fromCharCode(10));
 }
 
-function buildApplicationCompletedMessage(application = {}, requiredBalance = null) {
+function buildApplicationCompletedMessage(application = {}) {
   const basic = getBasic(application);
   const name = basic.name || basic.nickname || "신청자";
   const dashboardUrl = getDashboardUrl(application);
 
-  const amount = requiredBalance === null
-    ? getDepositRequiredBalance(application?.deposit || {})
-    : Number(requiredBalance);
-  const depositLine = amount === 0
-    ? `${name}님, 프로필 검토와 예치금 면제 처리가 완료되었습니다.`
-    : `${name}님, 예치금 ${amount.toLocaleString()}원 입금 확인과 프로필 검토가 완료되었습니다.`;
-
   return [
     "[투윅스] 신청이 완료되었습니다.",
-    depositLine,
-    "",
-    "이제 매칭 가능 상태로 등록되었습니다.",
-    "프로필 검토 후 매칭 가능 순서에 따라 안내드리고 있습니다.",
-    "적합한 매칭이 가능한 경우 순차적으로 안내드리겠습니다.",
+    `${name}님, 프로필 검토가 완료되었습니다. 적합한 소개가 준비되면 연락드릴게요.`,
+    AFTER_MUTUAL_ACCEPTANCE_LINE,
     "",
     "신청현황 확인:",
     dashboardUrl,
@@ -1332,7 +1274,9 @@ async function completeApplicationRecord(application = {}, adminUid = "", amount
   assertTwoWeeksProfilePhotos(application);
 
   const nowClient = new Date().toISOString();
-  const depositConfirmation = buildDepositConfirmationPatch(application, adminUid, amountOverride);
+  // Completing a registration NEVER fabricates a bank transfer.
+  const depositConfirmation = resolveDepositAmount(application, amountOverride) === 0
+    ? buildDepositConfirmationPatch(application, adminUid, 0) : {patch:{}};
   const patch = {
     status: "approved",
     reviewStatus: "approved",
@@ -1351,7 +1295,7 @@ async function completeApplicationRecord(application = {}, adminUid = "", amount
   return application.id;
 }
 
-async function sendApplicationCompletedSms(application = {}, requiredBalance = null) {
+async function sendApplicationCompletedSms(application = {}) {
   const phone = getApplicationPhone(application);
 
   if (!phone) {
@@ -1362,7 +1306,7 @@ async function sendApplicationCompletedSms(application = {}, requiredBalance = n
   }
 
   try {
-    await sendLms(phone, buildApplicationCompletedMessage(application, requiredBalance), "투윅스 신청 완료", {
+    await sendLms(phone, buildApplicationCompletedMessage(application), "투윅스 신청 완료", {
       forceLms: true,
     });
 
@@ -1386,23 +1330,19 @@ async function sendApplicationCompletedSms(application = {}, requiredBalance = n
 export async function completeApplicationWithSms(application = {}, adminUid = "", amountOverride = null) {
   if (!application?.id) return null;
 
-  if (isApplicationCompleted(application)) {
-    return {
-      applicationId: application.id,
-      skipped: true,
-      reason: "이미 신청완료",
-      sms: {
-        status: "skipped",
-        reason: "ALREADY_COMPLETED",
-      },
-    };
+  const ref = doc(db, "twoweeksApplications", application.id);
+  const snapshot = await getDoc(ref);
+  if (!snapshot.exists()) throw new Error("신청 정보를 찾을 수 없습니다.");
+  const current = { ...snapshot.data(), id: snapshot.id };
+  const completed = isApplicationCompleted(current);
+  if (completed && (current.applicationCompletedSms?.status !== "failed" ||
+    current.status !== "approved" || current.reviewStatus !== "approved" || current.withdrawal?.status === "completed")) {
+    return { applicationId: current.id, skipped: true, reason: "이미 신청완료", sms: { status: "skipped", reason: "ALREADY_COMPLETED" } };
   }
 
-  const requiredBalance = resolveDepositAmount(application, amountOverride);
-  await completeApplicationRecord(application, adminUid, requiredBalance);
-  const sms = await sendApplicationCompletedSms(application, requiredBalance);
-
-  await updateDoc(doc(db, "twoweeksApplications", application.id), {
+  if (!completed) await completeApplicationRecord(current, adminUid, amountOverride);
+  const sms = await sendApplicationCompletedSms(current);
+  await updateDoc(ref, {
     applicationCompletedSms: sms,
     applicationCompletedSmsUpdatedAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
@@ -1544,7 +1484,7 @@ async function approveApplicationRecord(application = {}, adminUid = "", amountO
   return application.id;
 }
 
-async function sendApprovalSms(application = {}, amountOverride = null) {
+async function sendApprovalSms(application = {}) {
   const phone = getApplicationPhone(application);
 
   if (!phone) {
@@ -1555,7 +1495,7 @@ async function sendApprovalSms(application = {}, amountOverride = null) {
   }
 
   try {
-    await sendLms(phone, buildApprovalMessage(application, amountOverride), "투윅스 신청 승인", {
+    await sendLms(phone, buildApprovalMessage(application), "투윅스 신청 승인", {
       forceLms: true,
     });
 
@@ -1580,7 +1520,7 @@ export async function approveApplicationWithSms(application = {}, adminUid = "",
   if (!application?.id) return null;
 
   await approveApplicationRecord(application, adminUid, amountOverride);
-  const sms = await sendApprovalSms(application, amountOverride);
+  const sms = await sendApprovalSms(application);
 
   await updateDoc(doc(db, "twoweeksApplications", application.id), {
     approvalSms: sms,
@@ -1676,6 +1616,9 @@ export async function sendIncompleteApplicationSms(application = {}, reasonText 
 export async function confirmDepositApplications(applications = [], adminUid = "", amountOverride = null) {
   const targets = applications.filter((item) => item?.id);
   targets.forEach(assertTwoWeeksIdentityVerified);
+  if (targets.length) {
+    throw new Error("회원가입 단계에서 만남 보증금을 선입금 확인할 수 없습니다. 일정관리의 보증금 대기 건에서 은행 입금을 확인해주세요.");
+  }
 
   await Promise.all(
     targets.map((application) => {
@@ -1698,13 +1641,13 @@ function buildProposalMessage(application = {}, candidate = {}) {
   const dashboardUrl = getProposalDashboardUrl(application);
 
   return [
-    "[투윅스] 이번 회차 후보가 도착했습니다.",
-    `${name}님, 확인 가능한 매칭 후보가 준비되었습니다.`,
+    "[투윅스] 새로운 인연을 소개해드려요.",
+    `${name}님, 이번에 소개해드릴 분이 도착했어요.`,
     "",
-    "신청현황 페이지에서 대상후보 탭을 확인한 뒤 2일 내 응답해주세요.",
+    "나의 소개 페이지에서 상대 프로필을 확인하고 안내된 기한 안에 응답해주세요.",
     "양쪽 모두 만남 진행 의사가 확인되면 일정/지역 조율 단계가 열립니다.",
     "",
-    candidateBasic.age ? `후보 정보: ${candidateBasic.age}세 / ${candidate?.identity?.jobCategory || "직장인"}` : null,
+    candidateBasic.age ? `소개 상대: ${candidateBasic.age}세 / ${candidate?.identity?.jobCategory || "직장인"}` : null,
     "",
     "신청현황 확인:",
     dashboardUrl,
@@ -1714,6 +1657,8 @@ function buildProposalMessage(application = {}, candidate = {}) {
 }
 
 async function sendProposalSms(application = {}, candidate = {}) {
+  // 테스트 신청자에게 실SMS를 발송하지 않는다. 일반 회원 발송 정책은 유지한다.
+  if (experiencePolicy.isTestMember(application)) return { status: "skipped", reason: "TEST_ACCOUNT" };
   const phone = getApplicationPhone(application);
 
   if (!phone) {
@@ -1724,7 +1669,7 @@ async function sendProposalSms(application = {}, candidate = {}) {
   }
 
   try {
-    await sendLms(phone, buildProposalMessage(application, candidate), "투윅스 후보 제안", {
+    await sendLms(phone, buildProposalMessage(application, candidate), "투윅스 새로운 소개", {
       forceLms: true,
     });
 
@@ -1759,9 +1704,8 @@ function buildCurrentProposal(candidateApplicationId, matchId, timing = {}) {
   };
 }
 
-async function hasExistingPairMatch(maleId = "", femaleId = "") {
-  if (!maleId || !femaleId) return false;
-
+async function getExistingPairMatches(maleId = "", femaleId = "") {
+  if (!maleId || !femaleId) return [];
   const snap = await getDocs(
     query(
       collection(db, "twoweeksMatches"),
@@ -1769,238 +1713,34 @@ async function hasExistingPairMatch(maleId = "", femaleId = "") {
       where("femaleApplicationId", "==", femaleId)
     )
   );
-
-  return !snap.empty;
+  return snap.docs.map((item) => ({ id: item.id, ...item.data() }));
 }
 
 export async function createTwoWeeksMatch({
   male,
   female,
   acknowledgedConflictCodes = [],
+  companyConfirmationKey = "",
+  mode="manual",
+  recommendationNote = "",
   adminUid = "",
 }) {
   if (!male?.id || !female?.id) return null;
 
-  // 화면의 후보 목록이 열린 뒤 상태나 회사 정보가 수정되거나 직접 호출되는 경우에도
-  // 최신 신청서를 다시 읽어 참여 자격과 동일 회사 여부를 최종 확인한다.
-  const [latestMaleSnap, latestFemaleSnap] = await Promise.all([
-    getDoc(doc(db, "twoweeksApplications", male.id)),
-    getDoc(doc(db, "twoweeksApplications", female.id)),
-  ]);
+  const create = httpsCallable(getFunctions(undefined, "asia-northeast3"), "createTwoWeeksSafeMatch");
+  const result = (await create({maleApplicationId:male.id, femaleApplicationId:female.id,
+    mode,dispatchProtocol:1,acknowledgedConflictCodes, companyConfirmationKey, recommendationNote, operationId:crypto.randomUUID()})).data;
+  const matchId = result.matchId;
+  if (result.alreadyCreated) return {matchId, smsResults:{male:{status:"skipped"},female:{status:"skipped"}}};
 
-  if (!latestMaleSnap.exists() || !latestFemaleSnap.exists()) {
-    throw new Error("신청자 정보를 찾을 수 없습니다. 목록을 새로고침한 뒤 다시 시도해주세요.");
-  }
-
-  const latestMale = { id: latestMaleSnap.id, ...latestMaleSnap.data() };
-  const latestFemale = { id: latestFemaleSnap.id, ...latestFemaleSnap.data() };
-  const maleBlockReason = getMatchingAvailabilityBlockReason(latestMale);
-  const femaleBlockReason = getMatchingAvailabilityBlockReason(latestFemale);
-
-  if (!isMatchAvailableApplication(latestMale) || !isMatchAvailableApplication(latestFemale)) {
-    const blocked = [
-      maleBlockReason ? `${getApplicationName(latestMale)}: ${maleBlockReason}` : "",
-      femaleBlockReason ? `${getApplicationName(latestFemale)}: ${femaleBlockReason}` : "",
-    ].filter(Boolean);
-
-    throw new Error(`현재 매칭 가능한 상태가 아닙니다. ${blocked.join(" / ")}`);
-  }
-
-  const sameCompany = getSameCompanyConflict(latestMale, latestFemale);
-
-  if (sameCompany.blocked) {
-    throw new Error(`동일 회사(${sameCompany.leftName}) 신청자끼리는 매칭할 수 없습니다.`);
-  }
-
-  if (getRoundId(latestMale) !== getRoundId(latestFemale)) {
-    throw new Error("서로 다른 회차의 신청자는 매칭할 수 없습니다. 두 회원의 회차를 먼저 확인해주세요.");
-  }
-
-  male = latestMale;
-  female = latestFemale;
-
-  const latestScore = getPairScore(male, female);
-
-  if (!latestScore.complete) {
-    throw new Error("매칭 적합도 필수정보가 모두 입력된 신청자만 매칭할 수 있습니다.");
-  }
-
-  const hardBlockers = getHardMatchingBlockers(latestScore);
-
-  if (hardBlockers.length) {
-    throw new Error(`매칭할 수 없는 조합입니다: ${hardBlockers.map((item) => item.label).join(" · ")}`);
-  }
-
-  const latestConflicts = getAdvisoryMatchingConflicts(latestScore);
-  const unacknowledgedConflicts = getUnacknowledgedMatchingConflicts(
-    latestScore,
-    acknowledgedConflictCodes
-  );
-
-  if (unacknowledgedConflicts.length) {
-    throw new Error(
-      `최신 핵심 조건 충돌 확인이 필요합니다: ${unacknowledgedConflicts
-        .map((item) => item.label)
-        .join(" · ")}. 목록을 새로고침한 뒤 충돌 내용을 확인해주세요.`
-    );
-  }
-
-  // 내부 평가/추천 보정값은 관리자 런타임에서만 사용하고 공개 매칭 문서에는 저장하지 않는다.
-  const {
-    rankingScore: _rankingScore,
-    internalAdjustment: _internalAdjustment,
-    adminRanking: _adminRanking,
-    ...publicScore
-  } = latestScore;
-
-  if (await hasExistingPairMatch(male.id, female.id)) {
-    throw new Error("이미 같은 상대와 매칭 이력이 있습니다. 중복 매칭은 생성할 수 없습니다.");
-  }
-
-  const roundId = getRoundId(male) || getRoundId(female);
-  const matchId = `${roundId}_${male.id}_${female.id}`;
-  const matchRef = doc(db, "twoweeksMatches", matchId);
-  const createdAtClient = new Date().toISOString();
-  const responseDueAtClient = addScheduleHoursClient(
-    TWOWEEKS_PROPOSAL_RESPONSE_DUE_HOURS,
-    createdAtClient
-  );
-  const schedulePolicy = buildTwoWeeksSchedulePolicy(createdAtClient);
-
-  const matchPayload = {
-      roundId,
-      maleApplicationId: male.id,
-      femaleApplicationId: female.id,
-      maleName: getApplicationName(male),
-      femaleName: getApplicationName(female),
-      candidatePreviews: {
-        [male.id]: buildCandidatePreviewForViewer(female),
-        [female.id]: buildCandidatePreviewForViewer(male),
-      },
-      securePhotoPolicy: {
-        proposalStageUsesClearPhotos: true,
-        originalPhotoVisibleFromProposal: true,
-        previewVersion: "clear_v1",
-        createdAtClient,
-      },
-      status: "proposed",
-      proposalStatus: "proposed",
-      scheduleStatus: "not_started",
-      responseDueDays: RESPONSE_DUE_DAYS,
-      responseDueHours: TWOWEEKS_PROPOSAL_RESPONSE_DUE_HOURS,
-      responseDueAtClient,
-      schedulePolicy,
-      scoreTotal: publicScore?.total || 0,
-      areaOverlap: publicScore?.areaOverlap || [],
-      timeOverlap: publicScore?.timeOverlap || [],
-      ageDiff: publicScore?.ageDiff ?? null,
-      matchingCompatibility: publicScore || null,
-      publicMatchingReasons: publicScore?.reasons || [],
-      publicMatchingReasonVersion: publicScore?.reasonVersion || "public_v2",
-      compatibilityConflictReview: {
-        status: latestConflicts.length ? "admin_confirmed" : "not_required",
-        conflictCodes: latestConflicts.map((item) => item.code),
-        conflictLabels: latestConflicts.map((item) => item.label),
-        reviewedByUid: latestConflicts.length ? adminUid : "",
-        reviewedAtClient: latestConflicts.length ? createdAtClient : "",
-      },
-      policySnapshot: {
-        proposalResponseDueDays: RESPONSE_DUE_DAYS,
-        proposalResponseDueHours: TWOWEEKS_PROPOSAL_RESPONSE_DUE_HOURS,
-        scheduleSelectionDueHours: TWOWEEKS_SCHEDULE_TOTAL_DUE_HOURS,
-        firstScheduleSelectionDueHours: TWOWEEKS_SCHEDULE_STAGE_DUE_HOURS,
-        counterpartScheduleSelectionDueHours: TWOWEEKS_SCHEDULE_STAGE_DUE_HOURS,
-        meetingWeekRule: schedulePolicy.meetingWeekRule,
-        meetingTimeZone: schedulePolicy.timeZone,
-        firstSelectorWins: true,
-        photoRevealAfterScheduleConfirmed: false,
-      },
-      createdAt: serverTimestamp(),
-      createdAtClient,
-      updatedAt: serverTimestamp(),
-      createdByUid: adminUid,
-  };
-
-  const maleRef = doc(db, "twoweeksApplications", male.id);
-  const femaleRef = doc(db, "twoweeksApplications", female.id);
-
-  // 마지막 저장 순간에 매칭 문서와 양쪽 신청서를 다시 확인한다. 두 관리자가
-  // 동시에 같은 회원을 선택해도 한 건만 성공하도록 원자적으로 잠근다.
-  await runTransaction(db, async (transaction) => {
-    const [matchSnap, maleSnap, femaleSnap] = await Promise.all([
-      transaction.get(matchRef),
-      transaction.get(maleRef),
-      transaction.get(femaleRef),
-    ]);
-
-    if (matchSnap.exists()) {
-      throw new Error("이미 생성된 매칭입니다. 화면을 새로고침해주세요.");
-    }
-    if (!maleSnap.exists() || !femaleSnap.exists()) {
-      throw new Error("신청자 정보를 다시 확인할 수 없습니다.");
-    }
-
-    const transactionMale = { id: maleSnap.id, ...maleSnap.data() };
-    const transactionFemale = { id: femaleSnap.id, ...femaleSnap.data() };
-    if (!isMatchAvailableApplication(transactionMale) || !isMatchAvailableApplication(transactionFemale)) {
-      throw new Error("다른 작업에서 회원 상태가 변경되었습니다. 목록을 새로고침해주세요.");
-    }
-    if (getRoundId(transactionMale) !== roundId || getRoundId(transactionFemale) !== roundId) {
-      throw new Error("회원의 회차가 변경되었습니다. 목록을 새로고침해주세요.");
-    }
-    if (getSameCompanyConflict(transactionMale, transactionFemale).blocked) {
-      throw new Error("동일 회사 신청자끼리는 매칭할 수 없습니다.");
-    }
-
-    transaction.set(matchRef, matchPayload);
-    transaction.update(maleRef, {
-      matchingStatus: "proposed",
-      currentProposal: buildCurrentProposal(female.id, matchId, {
-        createdAtClient,
-        responseDueAtClient,
-      }),
-      updatedAt: serverTimestamp(),
-    });
-    transaction.update(femaleRef, {
-      matchingStatus: "proposed",
-      currentProposal: buildCurrentProposal(male.id, matchId, {
-        createdAtClient,
-        responseDueAtClient,
-      }),
-      updatedAt: serverTimestamp(),
-    });
-  });
-
+  const claim=httpsCallable(getFunctions(undefined,"asia-northeast3"),"controlTwoWeeksProposalDispatch");
+  if(!(await claim({action:"claim",matchId})).data?.claimed)return {matchId,smsResults:{male:{status:"skipped"},female:{status:"skipped"}}};
   const smsResults = {
     male: await sendProposalSms(male, female),
     female: await sendProposalSms(female, male),
   };
 
-  await setDoc(
-    matchRef,
-    {
-      proposalSms: smsResults,
-      proposalSmsUpdatedAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    },
-    { merge: true }
-  );
-
-  await updateDoc(doc(db, "twoweeksApplications", male.id), {
-    "currentProposal.notificationStatus": smsResults.male.status,
-    "currentProposal.notificationUpdatedAt": serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  }).catch((error) => {
-    console.warn("[TwoWeeksAdmin] male proposal sms status update failed:", error);
-  });
-
-  await updateDoc(doc(db, "twoweeksApplications", female.id), {
-    "currentProposal.notificationStatus": smsResults.female.status,
-    "currentProposal.notificationUpdatedAt": serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  }).catch((error) => {
-    console.warn("[TwoWeeksAdmin] female proposal sms status update failed:", error);
-  });
+  await claim({action:"finish",matchId,results:smsResults});
 
   return {
     matchId,
@@ -2015,6 +1755,7 @@ export async function createBulkTwoWeeksMatches({ pairs = [], adminUid = "" }) {
     const result = await createTwoWeeksMatch({
       male: pair.male,
       female: pair.female,
+      mode:"automatic",
       adminUid,
     });
 
@@ -2036,6 +1777,45 @@ export async function prepareNextRoundApplication({
   const nowClient = new Date().toISOString();
   const isReady = mode === "ready";
   const currentApplication = await getApplicationById(applicationId);
+  if (!currentApplication) throw new Error("회원 신청서가 존재하지 않습니다.");
+  let verifiedMeetingCompleted = false;
+  if (isReady) {
+    if (!isActiveApplication(currentApplication) || !isFullyApprovedApplication(currentApplication) || !isIdentityVerifiedApplication(currentApplication)) {
+      throw new Error("이용 상태·승인·본인인증이 완료된 회원만 매칭풀에 복귀할 수 있습니다.");
+    }
+    if (!isMatchingDepositEligible(currentApplication.deposit || {},currentApplication) || isMatchingRestricted(currentApplication)) {
+      throw new Error("예치금 잔액 또는 회원 제재 상태를 확인해주세요. 제한 상태는 임의로 해제할 수 없습니다.");
+    }
+    if (currentApplication.matchingAvailability && currentApplication.matchingAvailability !== "active") {
+      throw new Error("매칭 일시정지·참여중단 상태는 먼저 별도 절차로 해제해야 합니다.");
+    }
+    if (["admin_review", "top_up_required", "sanction_restricted", "user_paused"].includes(String(currentApplication.nextRoundStatus || ""))) {
+      throw new Error("검토·추가예치·제재·회원 일시정지 사유를 먼저 해결해야 합니다.");
+    }
+    const proposal = currentApplication.currentProposal || {};
+    // 수락/거절 결과는 proposal.status(초기 proposed)보다 proposal.response에 먼저 반영될 수 있습니다.
+    // 거절한 소개를 영구히 진행 중으로 오판하지 않되, 매칭 문서도 반드시 대조합니다.
+    const terminalStates = new Set(["expired", "proposal_expired", "schedule_expired", "declined", "failed", "cancelled", "canceled", "completed", "withdrawn"]);
+    const proposalStates = [proposal.response, proposal.status].map((value) => String(value || ""));
+    if (proposal.candidateApplicationId && !proposalStates.some((value) => terminalStates.has(value))) {
+      throw new Error("진행 중인 소개가 있으므로 다음 회차로 복귀할 수 없습니다.");
+    }
+    const linkedMatchId = String(proposal.matchId || matchId || "");
+    if (proposal.matchId && matchId && proposal.matchId !== matchId) {
+      throw new Error("선택한 매칭과 회원의 현재 소개가 다릅니다. 목록을 새로고침해주세요.");
+    }
+    if (linkedMatchId) {
+      const linkedMatchSnap = await getDoc(doc(db, "twoweeksMatches", linkedMatchId));
+      if (!linkedMatchSnap.exists()) throw new Error("이전 매칭 기록을 확인할 수 없습니다. 먼저 매칭 이력을 확인해주세요.");
+      const linkedMatch = linkedMatchSnap.data() || {};
+      const currentMatchState = [linkedMatch.status, linkedMatch.proposalStatus, linkedMatch.scheduleStatus].map((value) => String(value || ""));
+      if (!currentMatchState.some((value) => terminalStates.has(value))) {
+        throw new Error("연결된 매칭이 아직 종료되지 않았습니다. 상대방 상태와 매칭 종료 처리를 확인해주세요.");
+      }
+      verifiedMeetingCompleted = ["completed"].includes(String(linkedMatch.status || "")) ||
+        ["feedback_requested", "completed"].includes(String(linkedMatch.meetingStatus || ""));
+    }
+  }
   if (isReady && !hasMatchingEligibleProfilePhotos(currentApplication || {})) {
     throw new Error(`다음 매칭을 준비하려면 프로필 사진이 최소 ${TWOWEEKS_MIN_PROFILE_PHOTOS}장 필요합니다. 기존 승인 1~2장 회원은 예외입니다.`);
   }
@@ -2071,9 +1851,11 @@ export async function prepareNextRoundApplication({
               contactClosedAtClient: nowClient,
             }
           : {}),
-        lastCompletedMatchId: matchId || "",
-        lastCompletedAt: serverTimestamp(),
-        lastCompletedAtClient: nowClient,
+        ...(verifiedMeetingCompleted && matchId ? {
+          lastCompletedMatchId: matchId,
+          lastCompletedAt: serverTimestamp(),
+          lastCompletedAtClient: nowClient,
+        } : {}),
         updatedAt: serverTimestamp(),
       }
     : {
@@ -2086,7 +1868,6 @@ export async function prepareNextRoundApplication({
         nextRoundStatus: "user_paused",
         matchingAvailability: "paused",
         matchingPauseReason: "admin_override",
-        lastCompletedMatchId: matchId || "",
         pausedAt: serverTimestamp(),
         pausedAtClient: nowClient,
         updatedAt: serverTimestamp(),
@@ -2218,22 +1999,25 @@ function buildFinalMeetingMessage(application = {}, finalMeeting = {}) {
 
 
 function buildScheduleReminderMessage(application = {}, match = {}) {
-  const basic = getBasic(application);
-  const name = basic.name || basic.nickname || "신청자";
   const dashboardUrl = getDashboardUrl(application);
   const schedule = match?.schedule || {};
   const status = match?.scheduleStatus || schedule.status || "";
+  const dueAt = getScheduleStageDueAtClient(schedule, status);
+  const dueMs = Date.parse(dueAt);
+  const byWhen = Number.isFinite(dueMs) ? new Intl.DateTimeFormat("ko-KR", {
+    timeZone: "Asia/Seoul", month: "long", day: "numeric", hour: "numeric", minute: "2-digit",
+  }).format(dueMs) + "까지 선택해주세요." : "신청현황에 표시된 기한까지 선택해주세요.";
 
   const actionLine =
     status === "waiting_counterpart" || status === "needs_final_choice"
-      ? "상대가 선택한 일정 후보 중 가능한 일정 1개를 선택해주세요."
-      : "일정조율 탭에서 가능한 일정/지역 후보를 선택해주세요.";
+      ? "상대가 제안한 일시와 장소 중에서 각각 1개를 선택해주세요."
+      : "일정 조율에서 일시와 장소를 각각 3개 선택해주세요.";
 
   return [
     "[투윅스] 일정 선택 안내",
     "",
     actionLine,
-    "현재 단계 기한인 24시간 내 선택해주세요.",
+    byWhen,
     "",
     "신청현황:",
     dashboardUrl,
@@ -2278,48 +2062,30 @@ async function sendScheduleReminderToApplication(application = {}, match = {}) {
 export async function sendScheduleReminderSms({ match, adminUid = "" }) {
   if (!match?.id) throw new Error("리마인드할 매칭 정보가 없습니다.");
 
-  const schedule = match.schedule || {};
-  const status = match.scheduleStatus || schedule.status || "";
-  const targetIds = [];
+  const matchRef = doc(db, "twoweeksMatches", match.id);
+  const snapshot = await getDoc(matchRef);
+  if (!snapshot.exists()) throw new Error("리마인드할 매칭 정보를 찾을 수 없습니다.");
 
-  if (["ready", "needs_first_choice", "mutualAccepted"].includes(status) || match.status === "mutualAccepted") {
-    if (match.maleApplicationId) targetIds.push(match.maleApplicationId);
-    if (match.femaleApplicationId) targetIds.push(match.femaleApplicationId);
+  const current = { ...snapshot.data(), id: snapshot.id };
+  const targetIds = getScheduleReminderTargetIds(current);
+  if (!targetIds.length) {
+    throw new Error("입금 확인이 끝나고 일정 선택이 진행 중인 회원에게만 안내할 수 있습니다.");
   }
 
-  if (["waiting_counterpart", "needs_final_choice"].includes(status)) {
-    const counterpartId =
-      schedule.counterpartApplicationId ||
-      [match.maleApplicationId, match.femaleApplicationId].find((id) => id && id !== schedule.firstSelectorApplicationId);
+  const applications = await Promise.all(targetIds.map(getApplicationById));
+  const recipients = applications.filter((application) =>
+    application?.currentProposal?.matchId === current.id && isActiveApplication(application));
+  if (!recipients.length) throw new Error("현재 일정에 참여 중인 회원을 찾을 수 없습니다.");
+  const results = await Promise.all(recipients.map((application) => sendScheduleReminderToApplication(application, current)));
 
-    if (counterpartId) targetIds.push(counterpartId);
-  }
-
-  const uniqueTargetIds = Array.from(new Set(targetIds.filter(Boolean)));
-
-  if (!uniqueTargetIds.length) {
-    throw new Error("현재 상태에서는 리마인드 문자를 보낼 대상이 없습니다.");
-  }
-
-  const applications = await Promise.all(uniqueTargetIds.map((id) => getApplicationById(id)));
-  const results = [];
-
-  for (const application of applications.filter(Boolean)) {
-    results.push(await sendScheduleReminderToApplication(application, match));
-  }
-
-  await setDoc(
-    doc(db, "twoweeksMatches", match.id),
-    {
-      "schedule.lastReminderAt": serverTimestamp(),
-      "schedule.lastReminderAtClient": new Date().toISOString(),
-      "schedule.lastReminderByUid": adminUid,
-      "schedule.reminderCount": Number(schedule.reminderCount || 0) + 1,
-      "schedule.lastReminderResults": results,
-      updatedAt: serverTimestamp(),
-    },
-    { merge: true }
-  );
+  await updateDoc(matchRef, {
+    "schedule.lastReminderAt": serverTimestamp(),
+    "schedule.lastReminderAtClient": new Date().toISOString(),
+    "schedule.lastReminderByUid": adminUid,
+    "schedule.reminderCount": increment(1),
+    "schedule.lastReminderResults": results,
+    updatedAt: serverTimestamp(),
+  });
 
   return results;
 }
@@ -2359,93 +2125,16 @@ async function sendFinalMeetingSms(application = {}, finalMeeting = {}) {
 export async function confirmMeetingSchedule({ match, place = {}, adminUid = "" }) {
   if (!match?.id) throw new Error("확정할 매칭 정보가 없습니다.");
 
-  const finalChoice = match?.schedule?.finalChoice || match?.schedule?.selectedChoice || {};
-  const finalTimeChoice = match?.schedule?.finalTimeChoice || finalChoice?.timeChoice || finalChoice || {};
-  const finalPlaceChoice = match?.schedule?.finalPlaceChoice || finalChoice?.placeChoice || finalChoice || {};
-
-  if (!finalTimeChoice?.id && !finalTimeChoice?.startAtClient) {
-    throw new Error("상대가 선택한 일시가 아직 없습니다.");
+  const confirm = httpsCallable(getFunctions(undefined, "asia-northeast3"), "submitTwoWeeksSchedule");
+  const result = await confirm({ mode: "admin_confirm", matchId: match.id, place });
+  if (!result?.data?.ok) throw new Error("일정 확정 결과를 확인하지 못했습니다.");
+  if (result.data.awaitingDeposit) {
+    return { matchId:match.id, awaitingDeposit:true, paymentGate:result.data.paymentGate, smsResults:{} };
   }
-
-  if (
-    isValidTwoWeeksSchedulePolicy(match?.schedulePolicy) &&
-    !match.schedulePolicy.allowedTimeOptionIds.includes(finalTimeChoice.id)
-  ) {
-    throw new Error("고정된 다음 주말 후보에 포함되지 않은 일정입니다. 매칭 정보를 다시 확인해주세요.");
-  }
-
-  const meetingStartMs = Date.parse(String(finalTimeChoice?.startAtClient || ""));
-  if (!Number.isNaN(meetingStartMs) && meetingStartMs <= Date.now()) {
-    throw new Error("이미 지난 일시는 확정할 수 없습니다. 새 일정 후보를 안내해주세요.");
-  }
-
-  if (!(finalPlaceChoice?.placeId || finalPlaceChoice?.cafeId || finalPlaceChoice?.cafeName)) {
-    throw new Error("상대가 선택한 장소가 아직 없습니다.");
-  }
-
-  const placeName = String(place.placeName || finalPlaceChoice.cafeName || "").trim();
-  if (!placeName) throw new Error("장소명을 입력해주세요.");
-
-  const finalMeeting = {
-    ...finalChoice,
-    ...finalTimeChoice,
-    ...finalPlaceChoice,
-    timeChoice: finalTimeChoice,
-    placeChoice: finalPlaceChoice,
-    finalTimeChoice,
-    finalPlaceChoice,
-    placeName,
-    address: String(place.address || finalPlaceChoice.address || "").trim(),
-    mapUrl: String(place.mapUrl || finalPlaceChoice.cafeMapUrl || "").trim(),
-    memo: String(place.memo || "").trim(),
-    confirmedAtClient: new Date().toISOString(),
-    confirmedByUid: adminUid,
-  };
-
+  const { finalMeeting } = result.data;
   const male = await getApplicationById(match.maleApplicationId);
   const female = await getApplicationById(match.femaleApplicationId);
-
   const matchRef = doc(db, "twoweeksMatches", match.id);
-
-  await setDoc(
-    matchRef,
-    {
-      status: "confirmed",
-      scheduleStatus: "confirmed",
-      photoRevealStatus: "revealed",
-      finalMeeting,
-      schedule: {
-        status: "confirmed",
-        finalTimeChoice,
-        finalPlaceChoice,
-        finalChoice,
-        selectedChoice: finalChoice,
-        finalMeeting,
-        confirmedAt: serverTimestamp(),
-        confirmedAtClient: finalMeeting.confirmedAtClient,
-      },
-      updatedAt: serverTimestamp(),
-      confirmedByUid: adminUid,
-    },
-    { merge: true }
-  );
-
-  const applicationPatch = {
-    matchingStatus: "confirmed",
-    photoRevealStatus: "revealed",
-    "currentProposal.photoRevealStatus": "revealed",
-    "schedule.status": "confirmed",
-    "schedule.finalMeeting": finalMeeting,
-    "schedule.confirmedAt": serverTimestamp(),
-    "schedule.confirmedAtClient": finalMeeting.confirmedAtClient,
-    updatedAt: serverTimestamp(),
-  };
-
-  await Promise.all(
-    [male, female]
-      .filter((item) => item?.id)
-      .map((application) => updateDoc(doc(db, "twoweeksApplications", application.id), applicationPatch))
-  );
 
   const smsResults = {
     male: male ? await sendFinalMeetingSms(male, finalMeeting) : { status: "skipped", reason: "NO_MALE_APPLICATION" },
@@ -2487,6 +2176,12 @@ export async function resolveNoShowReview({
 }) {
   if (!match?.id) throw new Error("검토할 만남 정보가 없습니다.");
   if (!reporterApplicationId) throw new Error("신고자 정보를 확인할 수 없습니다.");
+  // This legacy client workflow immediately deducts a fixed male-only deposit.
+  // Never apply it to a new billed match with female deposits or manual review.
+  // Check BEFORE writing noShowReview; otherwise a rejected attempt changes DB.
+  if (match.pricingPolicySnapshot?.version === "twoweeks_billing_2026_11_v1") {
+    throw new Error("신규 요금정책 매칭의 노쇼 금전 심사는 별도 관리자 검토가 필요합니다. 기존 노쇼 확정 기능으로 처리할 수 없습니다.");
+  }
 
   const cleanStatus = String(status || "evidence_requested");
   const finalAccusedId =
@@ -2537,7 +2232,8 @@ export async function resolveNoShowReview({
     if (!applicationSnap?.exists()) return;
     const application = { id: applicationSnap.id, ...applicationSnap.data() };
     const deposit = application.deposit || {};
-    const eligible = isDepositParticipationEligible(deposit);
+    // 최초 선입금은 불필요합니다. 재소개는 허용하고 상호 수락 후 일정조율 전 보증금을 확인합니다.
+    const eligible = isMatchingDepositEligible(deposit);
 
     if (eligible && hasMatchingEligibleProfilePhotos(application)) {
       await updateDoc(applicationRef, { ...clearToReadyPatch, ...extraReadyPatch }).catch(() => {});
@@ -2579,11 +2275,11 @@ export async function resolveNoShowReview({
         ? { id: accusedSnap.id, ...accusedSnap.data() }
         : { id: finalAccusedId };
       const currentDeposit = accusedApplication.deposit || {};
-      const depositWaived = isDepositWaived(currentDeposit);
+      const depositWaived = accusedApplication.basic?.gender === "female" || isDepositWaived(currentDeposit);
       const alreadyDeductedForMatch =
         currentDeposit.noShowMatchId === match.id &&
         ["deducted_top_up_required", "top_up_completed"].includes(currentDeposit.noShowResolution);
-      const requiredBalance = getDepositRequiredBalance(currentDeposit);
+      const requiredBalance = depositWaived ? 0 : Math.min(20000, getDepositRequiredBalance(currentDeposit));
       const currentBalance = getDepositBalance(currentDeposit);
       const deductionAmount = Math.min(
         currentBalance,
@@ -2599,15 +2295,17 @@ export async function resolveNoShowReview({
         reason: "no_show_confirmed",
         matchId: match.id,
         adminUid,
-        note: "관리자 노쇼 확정에 따른 예치금 전액 차감",
+        note: "관리자 노쇼 확정에 따른 만남 보증금 차감(최대 20,000원)",
       });
 
       if (!alreadyDeductedForMatch && !depositWaived) {
+        const noShowCountAfter = Number(accusedApplication.sanctionSummary?.noShowCount || 0) + 1;
+        const restricted = noShowCountAfter >= 2;
         await updateDoc(accusedRef, {
-        matchingStatus: "paused",
-        nextRoundStatus: "top_up_required",
-        matchingAvailability: "paused",
-        matchingPauseReason: "top_up_required",
+        matchingStatus: restricted ? "paused" : "not_started",
+        nextRoundStatus: restricted ? "sanction_restricted" : "ready",
+        matchingAvailability: restricted ? "paused" : "active",
+        matchingPauseReason: restricted ? "sanction_restricted" : deleteField(),
         currentProposal: deleteField(),
         schedule: deleteField(),
         scheduleStatus: "not_started",
@@ -2639,7 +2337,7 @@ export async function resolveNoShowReview({
         const sms = await sendDepositMessage(
           accusedApplication,
           buildNoShowDepositDeductionMessage(accusedApplication, deductionAmount, topUpRequiredAmount),
-          "투윅스 노쇼 예치금 차감"
+          "투윅스 노쇼 만남 보증금 차감"
         );
 
         await updateDoc(accusedRef, {
@@ -2649,11 +2347,13 @@ export async function resolveNoShowReview({
       }
 
       if (depositWaived) {
+        const noShowCountAfter = Number(accusedApplication.sanctionSummary?.noShowCount || 0) + 1;
+        const restrictAfterNoShow = noShowCountAfter >= 2;
         await updateDoc(accusedRef, {
-          matchingStatus: "paused",
-          nextRoundStatus: "sanction_restricted",
-          matchingAvailability: "paused",
-          matchingPauseReason: "sanction_restricted",
+          matchingStatus: restrictAfterNoShow ? "paused" : "not_started",
+          nextRoundStatus: restrictAfterNoShow ? "sanction_restricted" : "ready",
+          matchingAvailability: restrictAfterNoShow ? "paused" : "active",
+          matchingPauseReason: restrictAfterNoShow ? "sanction_restricted" : deleteField(),
           currentProposal: deleteField(),
           schedule: deleteField(),
           scheduleStatus: "not_started",
@@ -2678,7 +2378,7 @@ export async function resolveNoShowReview({
         eventKey: `no_show_${match.id}`,
       });
 
-      if (depositWaived && requireDepositAfterNoShow) {
+      if (depositWaived && accusedApplication.basic?.gender !== "female" && requireDepositAfterNoShow) {
         await manageMemberSanction({
           applicationId: finalAccusedId,
           action: "require_deposit",
@@ -2762,4 +2462,11 @@ export async function moderateTwoWeeksMarketingContent({ type, contentId, action
   const callable = httpsCallable(functions, "moderateTwoWeeksMarketingContent");
   const result = await callable({ type, contentId, action, publicContent });
   return result?.data || { ok: true };
+}
+
+// 서버가 테스트 번호 4개 및 testMode/TEST_OTP를 검증한다. 대상 UID를 브라우저에서 지정하지 않는다.
+export async function resetDedicatedTwoWeeksTestData({ mode = "matching", execute = false, phone = "all" } = {}) {
+  const callable = httpsCallable(getFunctions(undefined, "asia-northeast3"), "resetTwoWeeksTestData");
+  const result = await callable({ mode, execute, phone });
+  return result?.data || {};
 }

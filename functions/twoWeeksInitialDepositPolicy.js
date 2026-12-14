@@ -1,7 +1,7 @@
-const { DEFAULT_DEPOSIT_AMOUNT } = require("./twoWeeksDepositPolicy");
+const { PRICES } = require("./twoWeeksBillingPolicy");
 
 const FEMALE_FIRST_COHORT_ROUND_ID = "twoweeks_beta_1";
-const FEMALE_FIRST_COHORT_POLICY_SOURCE = "female_first_cohort_2026";
+const FEMALE_FIRST_COHORT_POLICY_SOURCE = "female_default_2026";
 
 function normalizeGender(value = "") {
   const clean = String(value || "").trim().toLowerCase();
@@ -10,45 +10,34 @@ function normalizeGender(value = "") {
   return clean;
 }
 
-function shouldWaiveInitialDeposit({ gender = "", roundId = "" } = {}) {
-  return normalizeGender(gender) === "female" && String(roundId || "").trim() === FEMALE_FIRST_COHORT_ROUND_ID;
+function shouldWaiveInitialDeposit() {
+  return false; // No gender-wide waiver; only server-approved benefits may waive a meeting.
 }
 
-function buildInitialDeposit({ gender = "", roundId = "", incoming = {} } = {}) {
-  const waived = shouldWaiveInitialDeposit({ gender, roundId });
-  if (waived) {
-    return {
-      ...incoming,
-      policy: "waived",
-      policySource: FEMALE_FIRST_COHORT_POLICY_SOURCE,
-      amount: 0,
-      currency: "KRW",
-      status: "waived",
-      waived: true,
-      balance: 0,
-      requiredBalance: 0,
-      topUpRequiredAmount: 0,
-      totalDeposited: 0,
-      totalDeducted: 0,
-      participationEligible: true,
-      history: [],
-    };
-  }
-
+function buildInitialDeposit({ gender = "", incoming = {} } = {}) {
+  const amount = PRICES[normalizeGender(gender)]?.deposit || PRICES.male.deposit;
   return {
     ...incoming,
     policy: "required",
-    amount: DEFAULT_DEPOSIT_AMOUNT,
+    policySource: "standard_20261125",
+    amount: amount,
     currency: "KRW",
     status: "pending",
     waived: false,
     balance: 0,
-    requiredBalance: DEFAULT_DEPOSIT_AMOUNT,
-    topUpRequiredAmount: DEFAULT_DEPOSIT_AMOUNT,
+    requiredBalance: amount,
+    topUpRequiredAmount: amount,
     totalDeposited: 0,
     totalDeducted: 0,
     participationEligible: false,
     history: [],
+    policySnapshot: {
+      amount, cancellationAfterMutualAcceptBeforeScheduleConfirmedDeduction:0,
+      cancellationAfterScheduleConfirmedUntilDayBeforeDeduction:0,
+      cancellationWithin24HoursDeduction:amount / 2, sameDayCancellationDeduction:amount / 2,
+      noShowDeduction:amount, topUpRequiredBeforeNextMatching:true,
+      matchingFailedCarryOverDefault:true,matchingFailedRefundOnRequest:true,normalParticipationRefundOrCarryOver:true,
+    },
   };
 }
 

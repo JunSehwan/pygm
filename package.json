@@ -4,10 +4,12 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "dev": "next -p 3060",
+    "dev": "NEXT_PUBLIC_TWOWEEKS_USE_EMULATORS=false NEXT_PUBLIC_TWOWEEKS_ENABLE_TEST_AUTH=false next -p 3060",
+    "dev:twoweeks-test": "NEXT_PUBLIC_FIREBASE_APIKEY=demo-api-key NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN=demo-twoweeks.firebaseapp.com NEXT_PUBLIC_FIREBASE_PROJECTID=demo-twoweeks NEXT_PUBLIC_FIREBASE_STORAGEBUCKET=demo-twoweeks.appspot.com NEXT_PUBLIC_FIREBASE_MESSAGINGSENDERID=123456789 NEXT_PUBLIC_FIREBASE_APPID=1:123456789:web:abcdef012345 NEXT_PUBLIC_TWOWEEKS_USE_EMULATORS=true NEXT_PUBLIC_TWOWEEKS_ENABLE_TEST_AUTH=true next -p 3060",
+    "emulators:twoweeks-test": "firebase emulators:start --project demo-twoweeks --only auth,firestore,functions,storage",
     "build": "next build",
     "start": "NODE_ENV=production next start -p 3060",
-    "lint": "next lint",
+    "lint": "ESLINT_USE_FLAT_CONFIG=false next lint",
     "serve": "firebase serve -p 3060"
   },
   "keywords": [],

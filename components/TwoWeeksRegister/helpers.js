@@ -1,4 +1,5 @@
-import { TARGET_BIRTH_YEAR_MAX, TARGET_BIRTH_YEAR_MIN } from "./constants";
+import { isRegistrationImageCandidate, IMAGE_INPUT_MAX_BYTES } from "./registrationUploadPolicy.mjs";
+import { birthYearError, introCharacterCount, MIN_INTRO_LENGTH, MAX_INTRO_LENGTH, MIN_HEIGHT, MAX_HEIGHT } from "../TwoWeeksShared/registrationRules";
 import {
   TWOWEEKS_MAX_PROFILE_PHOTOS,
   TWOWEEKS_MIN_PROFILE_PHOTOS,
@@ -73,7 +74,7 @@ export function formatFullAgeLabel({ birth = "", birthYear = "", age = "" } = {}
 
 export function isImageFile(file) {
   if (!file) return false;
-  return ["image/jpeg", "image/jpg", "image/png", "image/webp"].includes(file.type);
+  return isRegistrationImageCandidate(file);
 }
 
 export function focusFirstError() {
@@ -104,9 +105,8 @@ export function validateStep1(form) {
   if (form.nickname?.trim() && form.nickname.trim().length < 2) {
     errors.nickname = "닉네임은 2자 이상 입력해주세요.";
   }
-  if (!birthYear || birthYear < TARGET_BIRTH_YEAR_MIN || birthYear > TARGET_BIRTH_YEAR_MAX) {
-    errors.birthYear = `${TARGET_BIRTH_YEAR_MIN}년생 ~ ${TARGET_BIRTH_YEAR_MAX}년생만 신청할 수 있습니다.`;
-  }
+  const yearError = birthYearError(form.gender, birthYear);
+  if (yearError) errors.birthYear = yearError;
   if (!phone || phone.length < 10) errors.phone = "연락처를 정확히 입력해주세요.";
   if (!(form.phoneVerified === true && form.identityVerifiedData?.verified === true)) {
     errors.phoneVerify = "안전한 실제 만남을 위해 본인인증을 완료해주세요.";
@@ -122,14 +122,14 @@ export function validateStep1(form) {
   if (!form.maritalStatus) errors.maritalStatus = "미혼/싱글 여부를 확인해주세요.";
   if (form.maritalStatus !== "single") errors.maritalStatus = "투윅스 1기는 미혼/싱글만 신청할 수 있습니다.";
   const height = Number(form.height);
-  if (!String(form.height ?? "").trim() || !Number.isInteger(height) || height < 100 || height > 250) {
-    errors.height = "키를 숫자로 입력해주세요.";
+  if (!String(form.height ?? "").trim() || !Number.isInteger(height) || height < MIN_HEIGHT || height > MAX_HEIGHT) {
+    errors.height = `${MIN_HEIGHT}~${MAX_HEIGHT}cm에서 선택해주세요.`;
   }
   if (!form.availableTimeSlots?.length) errors.availableTimeSlots = "가능한 시간대를 1개 이상 남겨주세요.";
-  if (!form.introduction?.trim()) errors.introduction = "1줄 자기소개를 입력해주세요.";
+  const introductionLength = introCharacterCount(form.introduction);
+  if (introductionLength < MIN_INTRO_LENGTH || introductionLength > MAX_INTRO_LENGTH) errors.introduction = `자기소개를 ${MIN_INTRO_LENGTH}~${MAX_INTRO_LENGTH}자로 작성해주세요.`;
   if (!form.marriagePlan) errors.marriagePlan = "결혼 의향을 선택해주세요.";
   if (!form.childrenPlan) errors.childrenPlan = "자녀 계획을 선택해주세요.";
-  if (!form.religion) errors.religion = "종교를 선택해주세요.";
   if (!form.smoking) errors.smoking = "흡연 여부를 선택해주세요.";
   if (!form.drinkingFrequency) errors.drinkingFrequency = "음주 빈도를 선택해주세요.";
 
@@ -154,6 +154,7 @@ export function validateStep2(form) {
   const invalidAdditional = (form.additionalPhotos || []).filter(Boolean).find((file) => !isImageFile(file));
   if (invalidAdditional) errors.additionalPhotos = "추가 사진은 JPG, PNG, WEBP 형식만 가능합니다.";
 
+  if (photos.some(file => file.size > IMAGE_INPUT_MAX_BYTES)) errors.additionalPhotos = "프로필 사진 원본은 파일당 50MB 이하로 선택해주세요.";
   if (!form.jobCategory) errors.jobCategory = "직업군을 선택해주세요.";
   if (form.jobCategory === "회사원" && !form.companyScale) errors.companyScale = "회사 유형을 선택해주세요.";
   if (!form.organizationName?.trim()) errors.organizationName = "회사명을 입력해주세요.";
@@ -161,6 +162,7 @@ export function validateStep2(form) {
   if (!form.educationLevel) errors.educationLevel = "최종학력을 선택해주세요.";
   if (!form.schoolName?.trim()) errors.schoolName = "학교명을 입력해주세요.";
   if (!form.verificationDocument) errors.verificationDocument = "신원 인증 자료를 업로드해주세요.";
+  if (form.verificationDocument?.size > IMAGE_INPUT_MAX_BYTES) errors.verificationDocument = "직업 인증자료 원본은 50MB 이하로 선택해주세요.";
   if (form.verificationDocument && !isImageFile(form.verificationDocument)) {
     errors.verificationDocument = "인증 자료는 JPG, PNG, WEBP 형식만 가능합니다.";
   }

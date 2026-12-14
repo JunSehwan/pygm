@@ -4,7 +4,6 @@ const TERMINAL = new Set(["completed", "failed", "expired", "cancelled", "cancel
 export function profileCompletion(application = {}) {
   const basic = application.basic || {};
   const identity = application.identity || {};
-  const traits = application.profileTraits || {};
   const prefs = application.matchingPreferences || {};
   const checks = [
     { key: "identity", label: "본인 확인", weight: 10, ok: basic.phoneVerified === true },
@@ -13,8 +12,7 @@ export function profileCompletion(application = {}) {
     { key: "photos", label: "프로필 사진", weight: 20, ok: Boolean(identity.representativePhoto && (identity.additionalPhotos || []).length >= 2) },
     { key: "job", label: "직업과 학력", weight: 15, ok: Boolean(identity.jobCategory && identity.educationLevel && identity.schoolName) },
     { key: "meeting", label: "만날 지역과 시간", weight: 15, ok: Boolean((basic.activityAreas || []).length && (basic.availableTimeSlots || []).length) },
-    { key: "traits", label: "관심사와 MBTI", weight: 5, ok: Boolean(traits.mbti && (traits.interests || []).length) },
-    { key: "preferences", label: "원하는 상대 조건", weight: 5, ok: Boolean(prefs.preferredAgeRange?.min || (prefs.preferredStyles || []).length) },
+    { key: "values", label: "결혼·자녀·생활 기준", weight: 10, ok: Boolean(prefs.marriagePlan && prefs.childrenPlan && prefs.smoking && prefs.drinkingFrequency) },
   ];
   return {
     percent: checks.filter((item) => item.ok).reduce((sum, item) => sum + item.weight, 0),
@@ -35,6 +33,7 @@ export function resolveHomeState({ application = {}, bestMatch = null, responseS
     return action("신청 상태를 확인해주세요.", "자세한 내용은 내 신청정보에서 확인할 수 있어요.", "신청정보 확인", "status");
   }
   if (feedbackReady) return action("만남은 어떠셨나요?", "오늘의 만남 이야기를 들려주세요.", "피드백 남기기", "feedback");
+  if (isActive && scheduleStatus === "deposit_pending") return action("만남 보증금 확인이 필요해요.", "보증금 확인 후 일정 선택이 시작돼요.", "보증금 확인하기", "schedule");
   if (isActive && scheduleOpen && scheduleStatus === "confirmed") {
     const fm = bestMatch?.finalMeeting || match.finalMeeting || match.schedule?.finalMeeting || {};
     const startAt = fm.startAtClient || fm.finalTimeChoice?.startAtClient || fm.timeChoice?.startAtClient;

@@ -1,3 +1,4 @@
+import { isReservedTwoWeeksTestPhone } from "../TwoWeeksShared/testAuth";
 import { StatusBadge } from "./AdminCommon";
 import { formatWon, getDepositBalance, getDepositRequiredBalance, getDepositTopUpRequiredAmount } from "../TwoWeeksShared/depositPolicy";
 import { TWOWEEKS_MIN_PROFILE_PHOTOS } from "../TwoWeeksShared/profilePhotoPolicy";
@@ -24,6 +25,13 @@ import {
   hasPenaltyRecord,
   normalizeArray,
 } from "./utils";
+
+function QaLabel({ application }) {
+  const basic = getBasic(application);
+  if (!application.testMode && application.phoneIdentityVerification?.provider !== "TEST_OTP" &&
+    !isReservedTwoWeeksTestPhone(basic.phoneNormalized || basic.phone)) return null;
+  return <span className="ml-1 inline-flex rounded bg-blue-100 px-1.5 py-0.5 text-[10px] font-bold text-blue-800">테스트</span>;
+}
 
 const ATTRIBUTION_LABELS = {
   instagram: "INSTAGRAM",
@@ -102,7 +110,7 @@ function MobileApplicationCard({
           <div className="flex items-start justify-between gap-2">
             <div className="min-w-0">
               <div className="whitespace-nowrap text-base font-black tracking-[-0.03em] text-zinc-950">
-                {basic.name || "-"}
+                {basic.name || "-"}<QaLabel application={item} />
               </div>
               <div className="truncate text-xs font-bold text-zinc-500">
                 {basic.nickname || item.id}
@@ -136,7 +144,7 @@ function MobileApplicationCard({
             <div>
               <div className="text-[11px] font-black text-zinc-400">상태</div>
               <div className="mt-1 flex flex-wrap gap-1.5">
-                <StatusBadge value={item.deposit?.status === "pending" && item.deposit?.requestStage === "later" ? "추후 안내" : getStatusLabel(item.deposit?.status || "pending")} tone={["confirmed", "waived"].includes(item.deposit?.status) ? "good" : "warn"} />
+                <StatusBadge value={item.deposit?.status === "pending" && item.deposit?.requestStage === "later" ? "추후 안내" : item.deposit?.status === "waived" && item.deposit?.policySource === "female_default_2026" ? "가입 시 입금 없음" : getStatusLabel(item.deposit?.status || "pending")} tone={["confirmed", "waived"].includes(item.deposit?.status) ? "good" : "warn"} />
                 {isMatchingRestricted(item) ? <StatusBadge value="노쇼 제재중" tone="bad" /> : null}
                 <StatusBadge value={getMatchingDisplayStatus(item)} tone={getMatchingDisplayTone(item)} />
                 {getMatchingAvailabilityBlockReason(item) ? (
@@ -152,7 +160,7 @@ function MobileApplicationCard({
                 ) : null}
               </div>
               <div className="mt-1 text-[11px] font-bold text-zinc-500">
-                예치금 {formatWon(getDepositBalance(item.deposit || {}))} / 기준 {formatWon(getDepositRequiredBalance(item.deposit || {}))}
+                만남 보증금 {formatWon(getDepositBalance(item.deposit || {}))} / 기준 {formatWon(getDepositRequiredBalance(item.deposit || {}))}
                 {item.deposit?.status === "topup_required" ? (
                   <span className="ml-1 text-rose-600">· 추가 {formatWon(getDepositTopUpRequiredAmount(item.deposit || {}))} 필요</span>
                 ) : null}
@@ -229,7 +237,7 @@ export default function ApplicationsTable({
 
       <div className="hidden overflow-x-auto border border-solid border-zinc-200 bg-white md:block">
         <table className="min-w-[1260px] w-full border-collapse text-left [&_tbody_td]:align-middle">
-          <thead className="bg-zinc-950 text-white">
+          <thead className=" text-black">
             <tr>
               {selectable ? (
                 <th className="w-12 border-solid border-r border-white/10 px-2 py-3 align-middle">
@@ -242,7 +250,7 @@ export default function ApplicationsTable({
                   />
                 </th>
               ) : null}
-              {["신청자", "연락처", "성별/나이", "직업", "지역", "시간", "검토", "예치금", "추가예치", "매칭", "무응답", "신청일"].map((head) => (
+              {["신청자", "연락처", "성별/나이", "직업", "지역", "시간", "검토", "만남 보증금", "추가예치", "매칭", "무응답", "신청일"].map((head) => (
                 <th
                   key={head}
                   className={cx(
@@ -298,7 +306,7 @@ export default function ApplicationsTable({
                         <div className="h-10 w-14 bg-zinc-100" />
                       )}
                       <div>
-                        <div className="font-black text-zinc-950">{basic.name || "-"}</div>
+                        <div className="font-black text-zinc-950">{basic.name || "-"}<QaLabel application={item} /></div>
                         <div className="text-xs font-semibold text-zinc-500">{basic.nickname || item.id}</div>
                         {/* <div className={`mt-0.5 text-[10px] font-black ${getProfilePhotoCount(item) >= TWOWEEKS_MIN_PROFILE_PHOTOS ? "text-emerald-600" : hasLegacyApprovedProfilePhotoException(item) ? "text-blue-600" : "text-amber-600"}`}>
                           사진 {getProfilePhotoCount(item)}장{hasLegacyApprovedProfilePhotoException(item) ? " · 기존 승인" : ""}
@@ -321,7 +329,7 @@ export default function ApplicationsTable({
                   <td className="px-2 py-3 text-xs font-bold text-zinc-700">{formatTimeSlots(basic.availableTimeSlots) || "-"}</td>
                   <td className="px-2 py-3"><StatusBadge value={item.reviewStatus || "pending"} tone={item.reviewStatus === "approved" ? "good" : "warn"} /></td>
                   <td className="px-2 py-3">
-                    <StatusBadge value={item.deposit?.status === "pending" && item.deposit?.requestStage === "later" ? "추후 안내" : getStatusLabel(item.deposit?.status || "pending")} tone={["confirmed", "waived"].includes(item.deposit?.status) ? "good" : "warn"} />
+                    <StatusBadge value={item.deposit?.status === "pending" && item.deposit?.requestStage === "later" ? "추후 안내" : item.deposit?.status === "waived" && item.deposit?.policySource === "female_default_2026" ? "가입 시 입금 없음" : getStatusLabel(item.deposit?.status || "pending")} tone={["confirmed", "waived"].includes(item.deposit?.status) ? "good" : "warn"} />
                     {isMatchingRestricted(item) ? <div className="mt-1"><StatusBadge value={getSanctionStatusLabel(item)} tone="bad" /></div> : null}
                     <div className="mt-1 whitespace-nowrap text-xs font-bold text-zinc-500">
                       {formatWon(getDepositBalance(item.deposit || {}))} / 기준 {formatWon(getDepositRequiredBalance(item.deposit || {}))}
@@ -335,7 +343,7 @@ export default function ApplicationsTable({
                     ) : item.deposit?.status === "refunded" ? (
                       <span className="text-zinc-500">반환 완료</span>
                     ) : ["confirmed", "waived"].includes(item.deposit?.status) ? (
-                      <span className="text-emerald-600">없음</span>
+                      <span className="text-emerald-600">{item.deposit?.status === "waived" && item.deposit?.policySource === "female_default_2026" ? "매칭 시 확인" : "없음"}</span>
                     ) : (
                       <span className="text-zinc-400">최초 예치</span>
                     )}

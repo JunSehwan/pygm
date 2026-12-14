@@ -3,11 +3,15 @@ const admin = require("firebase-admin");
 const axios = require("axios");
 const CryptoJS = require("crypto-js");
 const crypto = require("crypto");
-const { assertApplicationOwner } = require("./twoWeeksCallerAuth");
+const { assertApplicationOwner, isVerifiedReservedQaApplication } = require("./twoWeeksCallerAuth");
 const {
   isTwoWeeksTestPhone,
+  isReservedTwoWeeksTestPhone,
+  isAuthorizedTwoWeeksQaIdentity,
   normalizeTwoWeeksPhone,
 } = require("./twoWeeksTestAuth");
+
+const { assertQaDashboardLookupAccess } = require("./twoWeeksDashboardQaProof");
 
 const OTP_TTL_MS = 5 * 60 * 1000;
 const OTP_MIN_INTERVAL_MS = 60 * 1000;
@@ -326,10 +330,18 @@ const requestTwoWeeksDashboardOtp = onCall(
     const db = admin.firestore();
     const phoneHash = sha256(phone);
     const ipHash = sha256(getClientIp(request));
+    const reservedTestPhone = isReservedTwoWeeksTestPhone(phone);
+    // A reserved test number must have a signed QA/admin identity. Check this
+    // before charging the public SMS rate limiter; otherwise a permitted QA
+    // tester is locked out by several attempts that never sent a real SMS.
+    const qaAuthorized = reservedTestPhone
+      ? (isTwoWeeksTestPhone(phone) || await assertQaDashboardLookupAccess(request, phone))
+      : false;
 
-    // 존재하지 않는 번호도 동일한 rate-limit을 먼저 소비하게 해서
-    // 대량 번호 대입으로 신청 여부를 탐색하는 것을 어렵게 한다.
-    await consumeRateLimit(db, { phoneHash, ipHash });
+    if (!qaAuthorized) {
+      // Normal SMS OTP requests keep per-IP and per-phone abuse protection.
+      await consumeRateLimit(db, { phoneHash, ipHash });
+    }
 
     const applications = await findApplicationsByPhone(db, phone);
     if (!applications.length) {
@@ -337,7 +349,8 @@ const requestTwoWeeksDashboardOtp = onCall(
       throw new HttpsError("not-found", "신청내역을 확인할 수 없습니다.");
     }
 
-    const testPhone = isTwoWeeksTestPhone(phone);
+    const testPhone = qaAuthorized || isTwoWeeksTestPhone(phone) ||
+      isAuthorizedTwoWeeksQaIdentity(request.auth, phone);
     const code = testPhone ? TEST_CODE : randomCode();
     const challengeId = crypto.randomBytes(24).toString("hex");
     const expiresAtMs = Date.now() + OTP_TTL_MS;
@@ -385,6 +398,11 @@ const verifyTwoWeeksDashboardOtp = onCall(
 
     if (!phone || code.length !== 6 || !challengeId) {
       throw new HttpsError("invalid-argument", "인증번호 정보를 확인해주세요.");
+    }
+
+    // Reject unauthorized QA callers before consuming the one-time challenge.
+    if (isReservedTwoWeeksTestPhone(phone)) {
+      await assertQaDashboardLookupAccess(request, phone);
     }
 
     const db = admin.firestore();
@@ -450,6 +468,30 @@ const verifyTwoWeeksDashboardOtp = onCall(
     const application = pickDashboardApplication(applications, preferredApplicationId);
     if (!application) throw new HttpsError("not-found", "신청내역을 확인할 수 없습니다.");
 
+    // A reserved verified QA member uses the *separate* QA Firebase Auth app.
+    // Never sign in with a custom token on the main site auth: doing so would
+    // sign out the administrator across all browser tabs of this origin.
+    // The OTP itself is tied to the signed caller who requested the challenge;
+    // re-check that request's authority before issuing a QA identity.
+    if (isReservedTwoWeeksTestPhone(phone) && isVerifiedReservedQaApplication(application)) {
+      await assertQaDashboardLookupAccess(request, phone);
+      const customToken = await admin.auth().createCustomToken(application.uid, {
+        twoweeksQa: true,
+        twoweeksQaPhone: phone,
+      });
+      return {
+        ok: true,
+        qaIsolated: true,
+        qaCustomToken: customToken,
+        sessionAuthorized: false,
+        applicationId: application.id,
+        phone,
+        name: application?.basic?.name || "",
+      };
+    }
+
+    // Keep original dashboard-session support for existing real members and
+    // archived test applicants whose original UID is not a reserved QA UID.
     const session = await createDashboardSession(db, request, application.id, "otp");
     return {
       ok: true,

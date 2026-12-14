@@ -1,70 +1,44 @@
-import { useEffect, useMemo, useState } from "react";
-import { collection, getDocs } from "firebase/firestore";
-import { db } from "firebaseConfig";
-import MobileFrame from "./MobileFrame";
+import { useEffect, useRef, useState } from "react";
+import { FiArrowLeft, FiArrowRight, FiMessageCircle } from "react-icons/fi";
+import useLandingMedia from "./useLandingMedia";
+import base from "./ConversionLanding.module.css";
+import styles from "./ScrollCinema.module.css";
 
-function Stars({ value = 0 }) {
-  return <div className="text-sm tracking-[0.08em] text-amber-500">{"★".repeat(Math.max(0, Math.min(5, Number(value || 0))))}</div>;
-}
-
-function sortRecent(rows = []) {
-  return [...rows].sort((a, b) => Date.parse(b.publishedAtClient || "") - Date.parse(a.publishedAtClient || ""));
-}
-
-export default function MarketingStoriesSection() {
-  const [reviews, setReviews] = useState([]);
-  const [stories, setStories] = useState([]);
-  const [loaded, setLoaded] = useState(false);
-
+export default function MarketingStoriesSection({ reviews = [] }) {
+  const railRef = useRef(null);
+  const { reduced } = useLandingMedia();
+  const [current, setCurrent] = useState(0);
+  const [limit, setLimit] = useState(0);
   useEffect(() => {
-    let alive = true;
-    (async () => {
-      try {
-        const [reviewSnap, storySnap] = await Promise.all([
-          getDocs(collection(db, "twoweeksPublicReviews")),
-          getDocs(collection(db, "twoweeksPublicSuccessStories")),
-        ]);
-        if (!alive) return;
-        setReviews(sortRecent(reviewSnap.docs.map((item) => ({ id: item.id, ...item.data() })).filter((item) => item.verified === true)).slice(0, 6));
-        setStories(sortRecent(storySnap.docs.map((item) => ({ id: item.id, ...item.data() })).filter((item) => item.verified === true)).slice(0, 3));
-      } catch (error) {
-        console.warn("[TwoWeeksLanding] marketing stories load failed", error);
-      } finally {
-        if (alive) setLoaded(true);
-      }
-    })();
-    return () => { alive = false; };
-  }, []);
-
-  const hasContent = useMemo(() => reviews.length > 0 || stories.length > 0, [reviews, stories]);
-  if (!loaded || !hasContent) return null;
-
-  return (
-    <section className="border-b border-solid border-zinc-200 bg-white text-zinc-950">
-      <MobileFrame className="py-16 md:py-24">
-        <div className="max-w-3xl">
-          <div className="text-sm font-black tracking-[0.08em] text-[#ff5b4d]">실제 만남 후기</div>
-          <h2 className="mt-4 break-keep text-[34px] font-bold leading-tight tracking-[-0.05em] md:text-5xl">실제로 만나본 사람들의 이야기</h2>
-          <p className="mt-5 break-keep text-sm font-medium leading-7 text-zinc-600 md:text-base">투윅스에서 실제 만남을 완료한 회원이 남긴 후기와, 그 만남 이후 이어진 이야기를 익명으로 소개합니다.</p>
-        </div>
-
-        {reviews.length ? <div className="mt-9 grid gap-4 md:grid-cols-2 lg:grid-cols-3">{reviews.map((item) => (
-          <article key={item.id} className="rounded-[24px] border border-solid border-zinc-200 bg-zinc-50 p-5">
-            <div className="flex items-center justify-between gap-3"><Stars value={item.rating}/><span className="text-[11px] font-bold text-emerald-700">✓ 실제 만남 확인</span></div>
-            <p className="mt-4 break-keep text-sm font-semibold leading-7 text-zinc-700">“{item.content}”</p>
-            <div className="mt-4 text-xs font-bold text-zinc-400">{item.displayLabel || "익명 회원"}</div>
-          </article>
-        ))}</div> : null}
-
-        {stories.length ? <div className="mt-10 grid gap-4 md:grid-cols-3">{stories.map((item) => (
-          <article key={item.id} className="rounded-[24px] border border-solid border-orange-100 bg-orange-50 p-5">
-            <div className="text-[11px] font-black uppercase tracking-[0.16em] text-orange-500">2WEEKS STORY</div>
-            <h3 className="mt-2 text-lg font-black tracking-[-0.04em] text-zinc-950">만남 이후에도 인연을 이어가고 있어요</h3>
-            <p className="mt-3 break-keep text-sm font-semibold leading-7 text-zinc-700">“{item.content}”</p>
-            <div className="mt-4 text-xs font-bold text-zinc-500">{item.displayLabel || "익명 회원"} · ✓ 실제 만남 확인</div>
-          </article>
-        ))}</div> : null}
-      </MobileFrame>
-    </section>
-  );
+    const rail = railRef.current;
+    if (!rail) return undefined;
+    const update = () => {
+      const card = rail.querySelector("[data-review-card]");
+      if (!card) return;
+      const step = card.getBoundingClientRect().width + parseFloat(getComputedStyle(rail).columnGap || 16);
+      const max = Math.ceil(Math.max(0, rail.scrollWidth - rail.clientWidth) / step);
+      setLimit(max);
+      setCurrent(Math.min(max, Math.round(rail.scrollLeft / step)));
+    };
+    update();
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(update);
+    observer?.observe(rail);
+    rail.addEventListener("scroll", update, { passive: true });
+    window.addEventListener("resize", update);
+    return () => { observer?.disconnect(); rail.removeEventListener("scroll", update); window.removeEventListener("resize", update); };
+  }, [reviews.length]);
+  const move = index => {
+    const rail = railRef.current;
+    const card = rail?.querySelector("[data-review-card]");
+    if (!card) return;
+    const step = card.getBoundingClientRect().width + parseFloat(getComputedStyle(rail).columnGap || 16);
+    rail.scrollTo({ left: step * Math.max(0, Math.min(limit, index)), behavior: reduced ? "instant" : "smooth" });
+  };
+  return <section id="reviews" className={styles.reviews} aria-labelledby="tw-reviews-title"><div className={base.container}>
+    <div className={styles.reviewHeading} data-reveal><div><p className={base.eyebrow}>먼저 만나본 분들의 이야기</p><h2 id="tw-reviews-title">화면 밖에서 만난,<br/><em>진짜 이야기.</em></h2><p>카페에서 시작된 만남, 이렇게 느끼셨어요.</p></div><div className={styles.reviewControls}><span>{String(reviews.length ? current + 1 : 0).padStart(2, "0")} / {String(reviews.length).padStart(2, "0")}</span><button type="button" aria-label="이전 후기" disabled={current === 0} onClick={() => move(current - 1)}><FiArrowLeft/></button><button type="button" aria-label="다음 후기" disabled={current >= limit} onClick={() => move(current + 1)}><FiArrowRight/></button></div></div>
+    <div ref={railRef} className={styles.reviewRail} tabIndex={0} aria-label="투윅스 만남 후기, 좌우로 이동" onKeyDown={event => { if (event.key === "ArrowRight" || event.key === "ArrowLeft") { event.preventDefault(); move(current + (event.key === "ArrowRight" ? 1 : -1)); } }} data-reveal>
+      {!reviews.length ? <p className="py-6 text-sm text-zinc-500">공개 가능한 후기를 확인하고 있어요.</p> : null}
+      {reviews.map((review, index) => <article key={review.id} className={styles.reviewCard} data-review-card><div className={styles.reviewCardTop}><span>{String(index + 1).padStart(2, "0")}</span><FiMessageCircle aria-hidden="true"/></div><blockquote>“{review.content}”</blockquote><footer><strong>{review.displayLabel || "익명 회원"}{review.age ? ` · ${review.age}세` : ""}</strong><span>투윅스 만남 후기</span></footer></article>)}
+    </div>
+  </div></section>;
 }

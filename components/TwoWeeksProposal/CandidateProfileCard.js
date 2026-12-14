@@ -28,10 +28,10 @@ export default function CandidateProfileCard({
           <FiMessageCircle />
         </div>
         <h2 className="mt-5 text-2xl font-black tracking-[-0.04em] text-zinc-950">
-          아직 표시할 후보가 없습니다
+          아직 소개된 분이 없습니다
         </h2>
         <p className="mt-3 break-keep text-sm leading-7 text-zinc-500">
-          신청 인원과 성비에 따라 후보 제안이 준비되지 않았을 수 있습니다.
+          신청 인원과 성비에 따라 소개가 아직 준비되지 않았을 수 있습니다.
           운영자가 확인 후 개별 안내드립니다.
         </p>
       </div>
@@ -56,7 +56,7 @@ export default function CandidateProfileCard({
 
         <div>
           <div className="inline-flex rounded-full bg-orange-50 px-3 py-1 text-xs font-black text-orange-600">
-            이번 회차 우선 후보
+            이번에 소개해드릴 분
           </div>
 
           <h2 className="mt-4 text-3xl font-black tracking-[-0.055em] text-zinc-950">
@@ -76,7 +76,7 @@ export default function CandidateProfileCard({
           <div className="mt-4 flex items-start gap-3 rounded-2xl bg-zinc-950 px-4 py-4 text-white">
             <FiLock className="mt-1 shrink-0 text-orange-400" />
             <p className="break-keep text-xs leading-6 text-zinc-300">
-              연락처와 인증자료는 공개되지 않습니다. 회사명은 양쪽 진행 의사 확인 후 공개됩니다.
+              정확한 회사·학교명과 인증자료는 상대방에게 공개되지 않습니다. 연락처는 실제 만남 후 상호 동의한 경우에만 연결됩니다.
               프로필 사진은 첫 제안 단계부터 선명하게 확인할 수 있습니다.
             </p>
           </div>
@@ -125,13 +125,13 @@ export default function CandidateProfileCard({
             </div>
 
             <h3 className="mt-5 text-2xl font-black tracking-[-0.04em] text-zinc-950">
-              {confirmType === "accepted" ? "이 후보를 만나볼까요?" : "이번 후보를 패스할까요?"}
+              {confirmType === "accepted" ? "이 분을 만나볼까요?" : "이번 소개를 패스할까요?"}
             </h3>
 
             <p className="mt-3 break-keep text-sm leading-7 text-zinc-500">
               {confirmType === "accepted"
                 ? "응답이 저장되면 운영자가 상대방 응답과 일정 가능 여부를 확인합니다."
-                : "패스해도 바로 연락처는 공개되지 않습니다. 후보풀 상황에 따라 다음 후보 제안이 어려울 수 있습니다."}
+                : "패스해도 바로 연락처는 공개되지 않습니다. 소개 상황에 따라 다음 안내까지 시간이 걸릴 수 있습니다."}
             </p>
 
             <div className="mt-6 flex gap-3">

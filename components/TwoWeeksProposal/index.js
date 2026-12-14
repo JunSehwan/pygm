@@ -1,4 +1,6 @@
 import { Component, useCallback, useEffect, useRef, useState } from "react";
+import toast, { Toaster } from "react-hot-toast";
+import { signOut } from "firebase/auth";
 import { useRouter } from "next/router";
 import { collection, getDocs, query, where } from "firebase/firestore";
 import { db } from "firebaseConfig";
@@ -23,9 +25,10 @@ import {
   saveScheduleChoices,
   saveScheduleFinalChoice,
   savePreMeetingNote,
-  saveMeetingAttendance,
   saveMeetingArrival,
   sendMissingArrivalAlert,
+  sendMeetingQuickMessage,
+  reportMeetingSupportIssue,
   saveMeetingProofPhoto,
   sendDashboardLookupCode,
   verifyDashboardLookupCode,
@@ -42,6 +45,8 @@ import {
   completeDashboardIdentityUpgrade,
 } from "./proposalService";
 import { normalizePhone } from "./helpers";
+import { getTwoWeeksQaServices } from "lib/twoWeeksQaSession";
+import { isReservedTwoWeeksTestPhone } from "../TwoWeeksShared/testAuth";
 import LoadingSpinner from "../TwoWeeksShared/LoadingSpinner";
 import {
   isTwoWeeksTestPhone,
@@ -79,7 +84,12 @@ class DashboardErrorBoundary extends Component {
             </h1>
             <button
               type="button"
-              onClick={this.props.onReset}
+              onClick={() => {
+                // Reload with the existing verified session instead of discarding
+                // the customer's OTP just because a render failed once.
+                this.props.onReset?.();
+                this.setState({ hasError: false });
+              }}
               className="mt-6 h-12 rounded-full bg-zinc-950 px-6 text-sm font-bold text-white"
             >
               다시 조회하기
@@ -177,20 +187,30 @@ function getDashboardLinkParams(query = {}) {
 
 function readStoredSessionState() {
   if (typeof window === "undefined") return { profile: null, expired: false };
-
+  let expired = false;
   try {
-    const raw = window.localStorage.getItem(PROPOSAL_SESSION_KEY);
-    if (!raw) return { profile: null, expired: false };
-
-    const parsed = JSON.parse(raw);
-    const savedAt = Number(parsed?.savedAt || 0);
-
-    if (!savedAt || Date.now() - savedAt > PROPOSAL_SESSION_TTL_MS) {
-      window.localStorage.removeItem(PROPOSAL_SESSION_KEY);
-      return { profile: null, expired: true };
+    // QA participants in separate tabs must not replace each other's cached
+    // application IDs. Keep their dashboard state in tab-scoped sessionStorage.
+    for (const store of [window.sessionStorage, window.localStorage]) {
+      const raw = store.getItem(PROPOSAL_SESSION_KEY);
+      if (!raw) continue;
+      const parsed = JSON.parse(raw);
+      const savedAt = Number(parsed?.savedAt || 0);
+      if (!savedAt || Date.now() - savedAt > PROPOSAL_SESSION_TTL_MS) {
+        store.removeItem(PROPOSAL_SESSION_KEY);
+        expired = true;
+        continue;
+      }
+      const profile = parsed?.profile || null;
+      // Old versions may have written a QA profile to localStorage; never
+      // revive those shared sessions in a different tab without QA sign-in.
+      if (store === window.localStorage && isReservedTwoWeeksTestPhone(profile?.phone || "")) {
+        store.removeItem(PROPOSAL_SESSION_KEY);
+        continue;
+      }
+      return { profile, expired: false };
     }
-
-    return { profile: parsed?.profile || null, expired: false };
+    return { profile: null, expired };
   } catch {
     return { profile: null, expired: true };
   }
@@ -202,34 +222,26 @@ function readStoredSession() {
 
 function writeStoredSession(profile) {
   if (typeof window === "undefined" || !profile?.verified) return;
-
   try {
-    // magic-link 원문 token은 localStorage에 장기 보관하지 않는다.
-    // 서버가 현재 Firebase Auth UID에 연결한 dashboard session이 실제 접근권한을 담당하며,
-    // 세션이 끊기거나 만료되면 휴대폰 OTP로 다시 인증한다.
     const { token: _discardedToken, ...safeProfile } = profile || {};
-    window.localStorage.setItem(
-      PROPOSAL_SESSION_KEY,
-      JSON.stringify({
-        profile: {
-          ...safeProfile,
-          method: PROPOSAL_SMS_SESSION_METHOD,
-        },
-        savedAt: Date.now(),
-      })
-    );
+    const qaProfile = isReservedTwoWeeksTestPhone(profile.phone || "");
+    const store = qaProfile ? window.sessionStorage : window.localStorage;
+    store.setItem(PROPOSAL_SESSION_KEY, JSON.stringify({
+      profile: { ...safeProfile, method: PROPOSAL_SMS_SESSION_METHOD },
+      savedAt: Date.now(),
+    }));
   } catch {
-    // localStorage 사용 불가 시 무시
+    // Storage may be unavailable in private-browsing configurations.
   }
 }
 
 function clearStoredSession() {
   if (typeof window === "undefined") return;
-
   try {
+    window.sessionStorage.removeItem(PROPOSAL_SESSION_KEY);
     window.localStorage.removeItem(PROPOSAL_SESSION_KEY);
   } catch {
-    // localStorage 사용 불가 시 무시
+    // Storage may be unavailable.
   }
 }
 
@@ -278,7 +290,7 @@ function needsDashboardIdentityUpgrade(application = {}) {
       application?.phoneIdentityVerification?.phone ||
       ""
   );
-  if (isTwoWeeksTestPhone(phone)) return false;
+  if (application?.testMode === true || application?.phoneIdentityVerification?.provider === "TEST_OTP" || isTwoWeeksTestPhone(phone)) return false;
 
   return !(
     application?.basic?.phoneVerified === true &&
@@ -328,6 +340,14 @@ export default function TwoWeeksProposalDashboard() {
   const [lookupVerifying, setLookupVerifying] = useState(false);
   const [identityError, setIdentityError] = useState("");
   const [lookupNotice, setLookupNotice] = useState("");
+  const [lookupCooldownUntil, setLookupCooldownUntil] = useState(0);
+  const [lookupNowMs, setLookupNowMs] = useState(0);
+  useEffect(() => {
+    if (!lookupCooldownUntil) return undefined;
+    setLookupNowMs(Date.now());
+    const timer = setInterval(() => setLookupNowMs(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [lookupCooldownUntil]);
 
   const [verifiedProfile, setVerifiedProfile] = useState(null);
   const [application, setApplication] = useState(null);
@@ -339,9 +359,9 @@ export default function TwoWeeksProposalDashboard() {
   const [savingResponse, setSavingResponse] = useState(false);
   const [savingSchedule, setSavingSchedule] = useState(false);
   const [savingPreMeetingNote, setSavingPreMeetingNote] = useState(false);
-  const [savingAttendance, setSavingAttendance] = useState(false);
   const [sendingMissingArrivalAlert, setSendingMissingArrivalAlert] = useState(false);
   const [savingProofPhoto, setSavingProofPhoto] = useState(false);
+  const [sendingQuickMeetingMessage, setSendingQuickMeetingMessage] = useState("");
   const [proofUploadProgress, setProofUploadProgress] = useState(0);
   const [savingProfile, setSavingProfile] = useState(false);
   const [profileUploadProgress, setProfileUploadProgress] = useState(0);
@@ -378,10 +398,10 @@ export default function TwoWeeksProposalDashboard() {
   }, []);
 
   const loadDashboard = useCallback(
-    async (profile) => {
+    async (profile, refreshProfile = false, { showLoading = true } = {}) => {
       if (!profile?.verified) return;
 
-      setLoadingData(true);
+      if (showLoading) setLoadingData(true);
       setIdentityError("");
 
       try {
@@ -391,10 +411,12 @@ export default function TwoWeeksProposalDashboard() {
           result = await loadApplicationByAccessToken({
             applicationId: profile.applicationId,
             token: profile.token,
+            refreshProfile,
           });
         } else if (profile.phone) {
           result = await loadApplicationByVerifiedPhone(profile.phone, {
             preferredApplicationId: profile.applicationId || "",
+            refreshProfile,
           });
         }
 
@@ -444,7 +466,7 @@ export default function TwoWeeksProposalDashboard() {
         setLookupNotice("세션이 끊어졌거나 조회 정보가 변경되었습니다. 휴대폰 번호 인증으로 다시 확인해주세요.");
         setIdentityError("");
       } finally {
-        setLoadingData(false);
+        if (showLoading) setLoadingData(false);
       }
     },
     [applyDashboardResult, resetDashboardState]
@@ -546,6 +568,10 @@ export default function TwoWeeksProposalDashboard() {
   }, [loadDashboard, loadDashboardByMagicLink, router.isReady, router.query]);
 
   const handleSendLookupCode = useCallback(async () => {
+    if (lookupCooldownUntil > Date.now()) {
+      setIdentityError(lookupChallenge?.ok ? "인증번호는 1분 후 다시 요청할 수 있습니다. 기존 인증번호를 입력해주세요." : "인증번호 요청이 제한되어 있어요. 잠시 후 다시 시도해주세요.");
+      return;
+    }
     const phoneNormalized = normalizePhone(lookupPhone);
 
     if (!phoneNormalized || phoneNormalized.length < 10) {
@@ -564,10 +590,12 @@ export default function TwoWeeksProposalDashboard() {
 
       if (!challenge?.ok) {
         setIdentityError(challenge?.message || "신청내역이 없습니다.");
+        if (challenge?.code === "RATE_LIMITED") setLookupCooldownUntil(Date.now() + 60000);
         setLookupChallenge(null);
         return;
       }
 
+      setLookupCooldownUntil(Date.now() + 60000);
       setLookupChallenge(challenge);
       if (challenge.testMode === true) {
         setLookupCode(TWOWEEKS_TEST_CODE);
@@ -582,7 +610,7 @@ export default function TwoWeeksProposalDashboard() {
     } finally {
       setLookupSending(false);
     }
-  }, [lookupPhone]);
+  }, [lookupPhone, lookupCooldownUntil, lookupChallenge?.ok]);
 
   const handleVerifyLookupCode = useCallback(async () => {
     const phoneNormalized = normalizePhone(lookupPhone);
@@ -614,6 +642,7 @@ export default function TwoWeeksProposalDashboard() {
         phone: phoneNormalized,
         code: cleanCode,
         challengeId: lookupChallenge.challengeId,
+        authMode: lookupChallenge.authMode || "main",
         preferredApplicationId: lookupChallenge.applicationId || "",
       });
 
@@ -665,6 +694,16 @@ export default function TwoWeeksProposalDashboard() {
   // Do not sign out the Firebase user globally: that may affect other services.
   const handleDashboardLogout = async () => {
     try {
+      const phone = normalizePhone(verifiedProfile?.phone || application?.basic?.phoneNormalized || "");
+      if (isReservedTwoWeeksTestPhone(phone)) {
+        const qaAuth = getTwoWeeksQaServices().auth;
+        if (typeof qaAuth.authStateReady === "function") await qaAuth.authStateReady();
+        if (qaAuth.currentUser?.uid === `twqa_${phone}`) {
+          await signOut(qaAuth);
+          handleResetIdentity();
+          return;
+        }
+      }
       const logout = httpsCallable(getFunctions(undefined, "asia-northeast3"), "logoutMyTwoWeeksDashboardSession");
       await logout();
       handleResetIdentity();
@@ -802,13 +841,13 @@ export default function TwoWeeksProposalDashboard() {
     })();
   }, [application, finishDashboardIdentityUpgrade, identityUpgradeRequired, router, router.isReady, router.query, verifiedProfile]);
 
-  const handleReload = () => {
+  const handleReload = (refreshProfile = false) => {
     if (!verifiedProfile) return;
-    loadDashboard(verifiedProfile);
+    return loadDashboard(verifiedProfile, refreshProfile === true);
   };
 
 
-  const handleSaveProfile = async (profileForm) => {
+  const handleSaveProfile = async (profileForm, { inlineFeedback = false } = {}) => {
     if (!application?.id) return;
 
     setSavingProfile(true);
@@ -825,21 +864,21 @@ export default function TwoWeeksProposalDashboard() {
       setApplication(updatedApplication);
       setProfileUploadProgress(100);
       saved = true;
-      alert(updatedApplication?.profileUpdateResult?.reviewRequired
+      if (!inlineFeedback) alert(updatedApplication?.profileUpdateResult?.reviewRequired
         ? "저장되었습니다. 사진·직업정보 변경은 운영자 재검토 후 다음 매칭부터 반영됩니다."
         : "프로필이 저장되었습니다.");
 
       if (verifiedProfile) {
         try {
-          await loadDashboard(verifiedProfile);
+          await loadDashboard(verifiedProfile, false, { showLoading: !inlineFeedback });
         } catch (reloadError) {
           console.error("[TwoWeeksProposal] profile reload error:", reloadError);
-          alert("저장은 완료됐지만 화면 갱신에 실패했습니다. 페이지를 새로고침해주세요.");
+          if (!inlineFeedback) alert("저장은 완료됐지만 화면 갱신에 실패했습니다. 페이지를 새로고침해주세요.");
         }
       }
     } catch (error) {
       console.error("[TwoWeeksProposal] profile update error:", error);
-      if (!saved) alert(error?.message || "프로필 저장 중 오류가 발생했습니다.");
+      if (!saved && !inlineFeedback) alert(error?.message || "프로필 저장 중 오류가 발생했습니다.");
       throw error;
     } finally {
       setSavingProfile(false);
@@ -873,38 +912,50 @@ export default function TwoWeeksProposalDashboard() {
   };
 
   const handleRequestDepositRefund = async (refundForm) => {
-    if (!application?.id) return false;
-
+    if (!application?.id || requestingDepositRefund) return false;
     setRequestingDepositRefund(true);
-
+    let submitted = null;
     try {
-      const result = await requestDepositRefund({
+      submitted = await requestDepositRefund({
         application,
         verifiedProfile,
         bankName: refundForm?.bankName,
         accountNumber: refundForm?.accountNumber,
         accountHolder: refundForm?.accountHolder,
-      });
-
-      if (verifiedProfile) {
-        await loadDashboard(verifiedProfile);
-      }
-
-      return result || { ok: true };
+      }) || { ok: true };
+      if (verifiedProfile) await loadDashboard(verifiedProfile);
+      return submitted;
     } catch (error) {
       console.error("[TwoWeeksProposal] deposit refund request error:", error);
-      alert(error?.message || "예치금 반환 요청 중 오류가 발생했습니다.");
-      return false;
+      alert(submitted ? "반환 요청은 접수됐지만 화면 갱신에 실패했습니다. 새로고침해주세요." : error?.message || "만남 보증금 반환 요청 중 오류가 발생했습니다.");
+      return submitted || false;
     } finally {
       setRequestingDepositRefund(false);
     }
   };
 
-  const handleLoadWithdrawalPreview = useCallback(async () => {
-    if (!application?.id) {
-      throw new Error("탈퇴할 신청 정보를 확인할 수 없습니다.");
-    }
-    return getWithdrawalPreview({ application });
+  const withdrawalApplicationId = application?.id;
+  const withdrawalApplicationUid = application?.uid;
+  const handleLoadWithdrawalPreview = useCallback(
+    () => getWithdrawalPreview({ application: { id: withdrawalApplicationId, uid: withdrawalApplicationUid } }),
+    [withdrawalApplicationId, withdrawalApplicationUid]
+  );
+
+  const handleWithdrawalOtpRequest = useCallback(async () => {
+    if (!application?.id) throw new Error("신청 정보를 확인할 수 없습니다.");
+    const phone = normalizePhone(application?.basic?.phoneNormalized || application?.basic?.phone || "");
+    const response = await sendDashboardLookupCode(phone);
+    if (!response?.ok) throw new Error(response?.message || "인증번호를 보내지 못했습니다.");
+    return response;
+  }, [application]);
+
+  const handleWithdrawalOtpVerify = useCallback(async ({ code, challengeId }) => {
+    if (!application?.id) throw new Error("신청 정보를 확인할 수 없습니다.");
+    const phone = normalizePhone(application?.basic?.phoneNormalized || application?.basic?.phone || "");
+    const response = await verifyDashboardLookupCode({ phone, code, challengeId, authMode: "main", preferredApplicationId: application.id });
+    if (!response?.ok) throw new Error(response?.message || "인증번호를 확인하지 못했습니다.");
+    if (response.applicationId !== application.id) throw new Error("다른 신청서로 인증되었습니다. 다시 시도해주세요.");
+    return response;
   }, [application]);
 
   const handleRequestWithdrawal = async (withdrawalForm) => {
@@ -931,9 +982,9 @@ export default function TwoWeeksProposalDashboard() {
       }
 
       const refundMessage = result?.refundStatus === "requested" && Number(result?.refundAmount || 0) > 0
-        ? `\n예치금 ${Number(result.refundAmount).toLocaleString("ko-KR")}원은 접수 후 3일 이내 입력한 계좌로 반환됩니다.`
+        ? `\n만남 보증금 ${Number(result.refundAmount).toLocaleString("ko-KR")}원은 접수 후 3일 이내 입력한 계좌로 반환됩니다.`
         : result?.refundStatus === "pending_admin_review"
-          ? "\n예치금은 운영자 확인 후 반환 가능 금액을 별도로 안내드립니다."
+          ? "\n만남 보증금은 운영자 확인 후 반환 가능 금액을 별도로 안내드립니다."
           : "";
       const deductionMessage = Number(result?.deductionAmount || 0) > 0
         ? `\n취소 정책에 따라 ${Number(result.deductionAmount).toLocaleString("ko-KR")}원이 차감되었습니다.`
@@ -951,7 +1002,8 @@ export default function TwoWeeksProposalDashboard() {
   };
 
   const handleRespond = async (response, declineReason = null) => {
-    if (!application || !bestMatch?.candidate) return;
+    if (!application || !bestMatch?.candidate || bestMatch.source === "current_profile_unavailable" ||
+        bestMatch.source === "match_preview_missing" || bestMatch.matchId !== application.currentProposal?.matchId) return false;
 
     setSavingResponse(true);
 
@@ -964,20 +1016,34 @@ export default function TwoWeeksProposalDashboard() {
       });
 
       setResponseStatus(response);
+      toast.success(
+        result?.alreadySubmitted ? "이미 선택이 저장돼 있어요." :
+          result?.bothAccepted ? "서로 수락했어요! 다음 단계를 확인해주세요." :
+            response === "accepted" ? "만나고 싶은 마음을 전했어요." : "이번 소개를 패스했어요.",
+        { duration: 2600, id: `proposal-response-${result?.matchId || application.currentProposal?.matchId}` }
+      );
 
       if (result?.bothAccepted) {
-        await router.replace(
-          {
-            pathname: router.pathname,
-            query: { ...router.query, section: "intro", tab: "schedule" },
-          },
-          undefined,
-          { shallow: true }
-        );
+        try {
+          await router.replace(
+            {
+              pathname: router.pathname,
+              query: { ...router.query, section: "intro", tab: "schedule" },
+            },
+            undefined,
+            { shallow: true }
+          );
+        } catch (navigationError) {
+          console.warn("[TwoWeeksProposal] response saved, schedule navigation unavailable:", navigationError);
+        }
       }
 
       if (verifiedProfile) {
-        await loadDashboard(verifiedProfile);
+        try { await loadDashboard(verifiedProfile); }
+        catch (refreshError) {
+          console.warn("[TwoWeeksProposal] response saved, dashboard refresh unavailable:", refreshError);
+          toast("선택이 저장됐어요. 화면이 바뀌지 않으면 새로고침해주세요.", { duration: 3600 });
+        }
       }
 
       return true;
@@ -997,10 +1063,9 @@ export default function TwoWeeksProposalDashboard() {
 
 
   const handleSaveScheduleChoices = async (choices) => {
-    if (!application || !bestMatch?.candidate) return;
-
+    if (!application || !bestMatch?.candidate || savingSchedule) return false;
     setSavingSchedule(true);
-
+    let submitted = false;
     try {
       await saveScheduleChoices({
         viewerApplication: application,
@@ -1008,23 +1073,22 @@ export default function TwoWeeksProposalDashboard() {
         choices,
         noShowPolicyAccepted: choices?.noShowPolicyAccepted === true,
       });
-
-      if (verifiedProfile) {
-        await loadDashboard(verifiedProfile);
-      }
+      submitted = true;
+      toast.success("일정 후보를 제출했어요.", { duration: 2400 });
+      if (verifiedProfile) await loadDashboard(verifiedProfile);
     } catch (error) {
       console.error("[TwoWeeksProposal] schedule choices save error:", error);
-      alert(error?.message || "일정 후보 저장 중 오류가 발생했습니다.");
+      alert(submitted ? "제출은 완료됐지만 화면 갱신에 실패했습니다. 새로고침해주세요." : error?.message || "일정 후보 저장 중 오류가 발생했습니다.");
     } finally {
       setSavingSchedule(false);
     }
+    return submitted;
   };
 
   const handleSaveFinalScheduleChoice = async (choice) => {
-    if (!application || !bestMatch?.candidate) return;
-
+    if (!application || !bestMatch?.candidate || savingSchedule) return false;
     setSavingSchedule(true);
-
+    let submitted = false;
     try {
       await saveScheduleFinalChoice({
         viewerApplication: application,
@@ -1032,16 +1096,16 @@ export default function TwoWeeksProposalDashboard() {
         choice,
         noShowPolicyAccepted: choice?.noShowPolicyAccepted === true,
       });
-
-      if (verifiedProfile) {
-        await loadDashboard(verifiedProfile);
-      }
+      submitted = true;
+      toast.success("선택한 일정과 장소를 저장했어요.", { duration: 2400 });
+      if (verifiedProfile) await loadDashboard(verifiedProfile);
     } catch (error) {
       console.error("[TwoWeeksProposal] final schedule save error:", error);
-      alert(error?.message || "일정 선택 중 오류가 발생했습니다.");
+      alert(submitted ? "선택은 완료됐지만 화면 갱신에 실패했습니다. 새로고침해주세요." : error?.message || "일정 선택 중 오류가 발생했습니다.");
     } finally {
       setSavingSchedule(false);
     }
+    return submitted;
   };
 
   const handleSavePreMeetingNote = async (note) => {
@@ -1050,11 +1114,14 @@ export default function TwoWeeksProposalDashboard() {
     setSavingPreMeetingNote(true);
 
     try {
-      await savePreMeetingNote({
+      const noteResult = await savePreMeetingNote({
         viewerApplication: application,
         candidateApplication: bestMatch.candidate,
         note,
       });
+      if (noteResult?.smsResult?.status === "failed") {
+        alert("한마디는 저장됐지만 상대방 문자를 보내지 못했어요. 상대방은 신청현황에서 확인할 수 있습니다.");
+      }
 
       if (verifiedProfile) {
         await loadDashboard(verifiedProfile);
@@ -1067,40 +1134,45 @@ export default function TwoWeeksProposalDashboard() {
     }
   };
 
-  const handleSaveMeetingAttendance = async () => {
-    if (!application || !bestMatch?.candidate) return;
-
-    setSavingAttendance(true);
-
+  const [reportingMeetingSupport, setReportingMeetingSupport] = useState("");
+  const handleReportMeetingSupport = async (issueType) => {
+    if (!application || reportingMeetingSupport) return false;
+    setReportingMeetingSupport(issueType);
+    let submitted = false;
     try {
-      await saveMeetingAttendance({
-        viewerApplication: application,
-        candidateApplication: bestMatch.candidate,
-        status: "attending",
-      });
-
-      if (verifiedProfile) {
-        await loadDashboard(verifiedProfile);
+      const result = await reportMeetingSupportIssue({viewerApplication:application, issueType});
+      submitted = true;
+      const labels = {late:"약 5분 지각 안내", cannot_find:"상대방 찾기", need_help:"도움 요청"};
+      if (result?.status === "sent") {
+        alert(`${labels[issueType] || "지원"} 요청을 접수하고 운영자에게 알렸어요.${result?.counterpartSms?.status === "sent" ? " 상대방에게도 안내했습니다." : ""}`);
+      } else if(result?.status === "test_recorded") {
+        alert("테스트 요청이 기록됐어요. 테스트 계정에는 실제 문자를 발송하지 않았습니다.");
+      } else if(result?.status === "already_reported" || result?.status === "processing") {
+        alert("이미 접수된 요청이에요. 계속 도움이 필요하면 운영자 채널로 문의해주세요.");
+      } else {
+        alert("요청 내용은 저장됐지만 문자 발송을 확인하지 못했어요. 운영자 채널로 직접 문의해주세요.");
       }
+      if (verifiedProfile) await loadDashboard(verifiedProfile);
     } catch (error) {
-      console.error("[TwoWeeksProposal] attendance save error:", error);
-      alert(error?.message || "참석 확인 저장 중 오류가 발생했습니다.");
-    } finally {
-      setSavingAttendance(false);
-    }
+      console.error("[TwoWeeksProposal] meeting support issue:", error);
+      alert(submitted ? "요청은 접수됐지만 화면 갱신에 실패했습니다. 새로고침해주세요." : error?.message || "요청 중 오류가 발생했습니다. 운영자 채널로 문의해주세요.");
+    } finally { setReportingMeetingSupport(""); }
+    return submitted;
   };
 
   const handleSendMissingArrivalAlert = async () => {
-    if (!application || !bestMatch?.candidate) return;
+    if (!application || !bestMatch?.candidate || sendingMissingArrivalAlert) return false;
 
     setSendingMissingArrivalAlert(true);
 
+    let submitted = false;
     try {
       const result = await sendMissingArrivalAlert({
         viewerApplication: application,
         candidateApplication: bestMatch.candidate,
       });
 
+      submitted = true;
       if (result?.status === "sent") {
         alert("상대방에게 현재 기다리고 있다는 안내 문자를 보냈습니다.");
       }
@@ -1110,7 +1182,7 @@ export default function TwoWeeksProposalDashboard() {
       }
     } catch (error) {
       console.error("[TwoWeeksProposal] missing arrival alert error:", error);
-      alert(error?.message || "상대 미도착 알림 발송 중 오류가 발생했습니다.");
+      alert(submitted ? "요청은 처리됐지만 화면 갱신에 실패했습니다. 새로고침해주세요." : error?.message || "상대 미도착 알림 발송 중 오류가 발생했습니다.");
 
       if (verifiedProfile) {
         await loadDashboard(verifiedProfile).catch(() => {});
@@ -1118,8 +1190,21 @@ export default function TwoWeeksProposalDashboard() {
     } finally {
       setSendingMissingArrivalAlert(false);
     }
+    return submitted;
   };
 
+
+  const handleSendQuickMeetingMessage = async (type) => {
+    if (!application || sendingQuickMeetingMessage) return {status: "processing"};
+    setSendingQuickMeetingMessage(type);
+    try {
+      const result = await sendMeetingQuickMessage({viewerApplication: application, type});
+      if (verifiedProfile) await loadDashboard(verifiedProfile).catch(() => {});
+      return result;
+    } finally {
+      setSendingQuickMeetingMessage("");
+    }
+  };
 
   const handleSaveMeetingProofPhoto = async ({ file }) => {
     if (!application || !bestMatch?.candidate) return false;
@@ -1129,23 +1214,32 @@ export default function TwoWeeksProposalDashboard() {
     let proofSaved = false;
 
     try {
-      await saveMeetingProofPhoto({
+      if (file) await saveMeetingProofPhoto({
         viewerApplication: application,
         candidateApplication: bestMatch.candidate,
         file,
         onProgress: setProofUploadProgress,
       });
-      proofSaved = true;
+      proofSaved = Boolean(file);
 
-      await saveMeetingArrival({
+      const arrivalResult = await saveMeetingArrival({
         viewerApplication: application,
         candidateApplication: bestMatch.candidate,
       });
 
-      if (verifiedProfile) {
-        await loadDashboard(verifiedProfile);
+      // 도착 후 재등록은 처음 도착 시간을 유지하고 상대방에게 자리 변경을 안내합니다.
+      if (file && arrivalResult?.alreadyConfirmed) {
+        try {
+          const notice = await sendMeetingQuickMessage({viewerApplication: application, type: "photo_updated"});
+          if (!["sent", "test_skipped"].includes(notice?.status)) {
+            alert("사진은 변경됐지만 상대방 문자는 발송되지 않았습니다. 빠른 알림 제한을 확인해주세요.");
+          }
+        } catch (error) {
+          console.warn("[TwoWeeksProposal] photo update notification failed", error?.message || error);
+          alert("사진은 변경됐지만 상대방 문자는 발송되지 않았습니다. 필요하면 빠른 알림 또는 한마디를 이용해주세요.");
+        }
       }
-
+      if (verifiedProfile) await loadDashboard(verifiedProfile).catch(() => {});
       return true;
     } catch (error) {
       console.error("[TwoWeeksProposal] proof photo / arrival save error:", error);
@@ -1168,28 +1262,32 @@ export default function TwoWeeksProposalDashboard() {
   };
 
   const handleCancelMatch = async () => {
-    if (!application?.id || !bestMatch?.match?.id) return false;
+    if (!application?.id || !bestMatch?.match?.id || cancellingMatch) return false;
 
     setCancellingMatch(true);
+    let submitted = false;
     try {
       const result = await cancelCurrentMatch({
         viewerApplication: application,
         match: bestMatch.match,
       });
+      if (result?.ok !== true) throw new Error("만남 취소 처리 결과를 확인할 수 없습니다. 신청현황을 다시 확인해주세요.");
 
       if (result?.ok) {
-        alert(
-          `만남 취소가 처리되었습니다.\n예치금 ${Number(result.deductionAmount || 0).toLocaleString()}원이 차감되었습니다.`
-        );
+        const message = Number(result.deductionAmount || 0) > 0
+          ? `만남 취소가 처리되었습니다.\n만남 보증금 ${Number(result.deductionAmount).toLocaleString()}원이 차감되었습니다.`
+          : "만남 취소가 처리되었습니다. 만남 보증금 차감은 없습니다.";
+        alert(message + (result.notificationWarning ? "\n일부 안내 문자 발송에 문제가 있어 운영자 확인이 필요합니다." : ""));
       }
 
+      submitted = true;
       if (verifiedProfile) await loadDashboard(verifiedProfile);
       return true;
     } catch (error) {
       console.error("[TwoWeeksProposal] match cancellation error:", error);
-      alert(error?.message || "만남 취소 처리 중 오류가 발생했습니다.");
+      alert(submitted ? "취소는 완료됐지만 화면 갱신에 실패했습니다. 새로고침해주세요." : error?.message || "만남 취소 처리 중 오류가 발생했습니다.");
       if (verifiedProfile) await loadDashboard(verifiedProfile).catch(() => {});
-      return false;
+      return submitted;
     } finally {
       setCancellingMatch(false);
     }
@@ -1312,6 +1410,10 @@ export default function TwoWeeksProposalDashboard() {
   return (
     <div className="min-h-screen bg-[#f6f8fb]">
       <ProposalHeader />
+      <Toaster position="top-center" containerStyle={{ zIndex: 12000, top: 80 }} toastOptions={{
+        style: { borderRadius: "12px", background: "#1b3455", color: "#fff", fontSize: "13px", fontWeight: 600, padding: "12px 16px" },
+        success: { iconTheme: { primary: "#9edbbd", secondary: "#1b3455" } },
+      }} />
 
       {!bootstrapped ? (
         <div className="flex min-h-[calc(100svh-80px)] items-center justify-center px-5 text-[#326bda]">
@@ -1342,6 +1444,7 @@ export default function TwoWeeksProposalDashboard() {
           }}
           onCodeChange={setLookupCode}
           onSendCode={handleSendLookupCode}
+          resendRemainingSeconds={Math.max(0, Math.ceil((lookupCooldownUntil - lookupNowMs) / 1000))}
           onVerifyCode={handleVerifyLookupCode}
         />
       ) : identityUpgradeRequired && application ? (
@@ -1354,7 +1457,7 @@ export default function TwoWeeksProposalDashboard() {
           onUsePhoneLookup={handleResetIdentity}
         />
       ) : typeof DashboardComponent === "function" ? (
-        <DashboardErrorBoundary onReset={handleResetIdentity}>
+        <DashboardErrorBoundary onReset={handleReload}>
           <DashboardComponent
             requestedTab={Array.isArray(router.query.tab) ? router.query.tab[0] : router.query.tab || ""}
             requestedSection={Array.isArray(router.query.section) ? router.query.section[0] : router.query.section || ""}
@@ -1367,8 +1470,8 @@ export default function TwoWeeksProposalDashboard() {
             savingResponse={savingResponse}
             savingSchedule={savingSchedule}
             savingPreMeetingNote={savingPreMeetingNote}
-            savingAttendance={savingAttendance}
             sendingMissingArrivalAlert={sendingMissingArrivalAlert}
+            reportingMeetingSupport={reportingMeetingSupport}
             savingProofPhoto={savingProofPhoto}
             proofUploadProgress={proofUploadProgress}
             savingProfile={savingProfile}
@@ -1384,8 +1487,10 @@ export default function TwoWeeksProposalDashboard() {
             onSaveScheduleChoices={handleSaveScheduleChoices}
             onSaveFinalScheduleChoice={handleSaveFinalScheduleChoice}
             onSavePreMeetingNote={handleSavePreMeetingNote}
-            onSaveMeetingAttendance={handleSaveMeetingAttendance}
             onSendMissingArrivalAlert={handleSendMissingArrivalAlert}
+            onSendQuickMeetingMessage={handleSendQuickMeetingMessage}
+            sendingQuickMeetingMessage={sendingQuickMeetingMessage}
+            onReportMeetingSupport={handleReportMeetingSupport}
             onSaveMeetingProofPhoto={handleSaveMeetingProofPhoto}
             onSaveProfile={handleSaveProfile}
             onSubmitVerificationDocument={handleSubmitVerificationDocument}
@@ -1396,6 +1501,8 @@ export default function TwoWeeksProposalDashboard() {
             onSetMatchingAvailability={handleSetMatchingAvailability}
             onLoadWithdrawalPreview={handleLoadWithdrawalPreview}
             onRequestWithdrawal={handleRequestWithdrawal}
+            onRequestWithdrawalOtp={handleWithdrawalOtpRequest}
+            onVerifyWithdrawalOtp={handleWithdrawalOtpVerify}
             onResetIdentity={handleResetIdentity}
             onDashboardLogout={handleDashboardLogout}
             onReload={handleReload}

@@ -63,6 +63,8 @@ export default function FilterBar({
       >
         <option value="all">운영 상태 전체</option>
         <option value="no_response_review">무응답 복귀 판단 필요</option>
+        <option value="gift_pending">상품권 지급 대기</option>
+        <option value="fee_refund_pending">이용료 환불 검토</option>
         <option value="other_paused">기타 사유 일시정지</option>
         <option value="pool_ready">현재 매칭풀 대기</option>
         <option value="penalty_history">무응답 과거 이력</option>

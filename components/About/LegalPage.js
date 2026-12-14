@@ -47,7 +47,8 @@ export default function LegalPage({
   return (
     <>
       <Head>
-        <title>{title} | {serviceLabel}</title>
+        <title>{`${title} | ${serviceLabel}`}</title>
+        <link key="canonical" rel="canonical" href={`https://${LEGAL_META.domain}${router.pathname.replace(/\/$/, "")}`} />
         <meta name="description" content={description || `${serviceLabel} ${title}`} />
       </Head>
 

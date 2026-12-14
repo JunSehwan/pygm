@@ -117,6 +117,11 @@ function formatKstDeadline(ms) {
   }).format(new Date(ms));
 }
 
+function belongsToCurrentMatch(application = {}, matchId = "") {
+  // An old feedback timeout must not reset an application already proposed to a new match.
+  return Boolean(matchId && application?.currentProposal?.matchId === matchId);
+}
+
 function getParticipantIds(match = {}) {
   return [match.maleApplicationId, match.femaleApplicationId].filter(Boolean);
 }
@@ -271,6 +276,23 @@ function buildPenaltyStats(application = {}, matchId = "", nowClient = "") {
   };
 }
 
+// Fee credits must never be consumed or silently released when meeting
+// attendance is unverified. Keep both members in operator review.
+function pausePaidOutcomeForReview({tx,matchRef,match,applications,nowClient,db}) {
+  const field=admin.firestore.FieldValue;
+  for (const app of applications) {
+    if (app.currentProposal?.matchId && app.currentProposal.matchId!==match.id) return false;
+  }
+  applications.forEach(app=>tx.set(db.collection('twoweeksApplications').doc(app.id),{
+    matchingStatus:'paused',matchingAvailability:'paused',matchingPauseReason:'paid_meeting_review',
+    nextRoundStatus:'admin_review',updatedAt:field.serverTimestamp(),
+  },{merge:true}));
+  tx.set(matchRef,{feedbackStatus:'paid_review_pending',nextRoundLifecycleStatus:'admin_review',
+    paidOutcomeReview:{status:'pending',reason:'feedback_timeout',createdAtClient:nowClient},
+    updatedAt:field.serverTimestamp()},{merge:true});
+  return true;
+}
+
 async function processPartialTimeout({ match, submittedApplicationId, missingApplicationId }) {
   const db = admin.firestore();
   const matchRef = db.collection("twoweeksMatches").doc(match.id);
@@ -308,6 +330,17 @@ async function processPartialTimeout({ match, submittedApplicationId, missingApp
 
     const submitter = { id: submitterSnap.id, ...submitterSnap.data() };
     const missing = { id: missingSnap.id, ...missingSnap.data() };
+    if (!belongsToCurrentMatch(submitter, match.id) || !belongsToCurrentMatch(missing, match.id)) {
+      result = { status: "skipped", reason: "PARTICIPANT_HAS_ANOTHER_CURRENT_MATCH" };
+      return;
+    }
+
+    if (freshMatch.pricingPolicySnapshot?.version === 'twoweeks_billing_2026_11_v1') {
+      const paused=pausePaidOutcomeForReview({tx,matchRef,match:freshMatch,
+        applications:[submitter,missing],nowClient,db});
+      result={status:paused?'paid_review':'skipped',reason:paused?'FEEDBACK_INCOMPLETE':'STALE_MATCH'};
+      return;
+    }
 
     tx.set(
       submitterRef,
@@ -461,6 +494,16 @@ async function processNoFeedbackTimeout({ match, participantIds = [] }) {
     }
 
     const applications = applicationSnaps.map((snap) => ({ id: snap.id, ...snap.data() }));
+    if (applications.some((application) => !belongsToCurrentMatch(application, match.id))) {
+      result = { status: "skipped", reason: "PARTICIPANT_HAS_ANOTHER_CURRENT_MATCH" };
+      return;
+    }
+
+    if (freshMatch.pricingPolicySnapshot?.version === 'twoweeks_billing_2026_11_v1') {
+      const paused=pausePaidOutcomeForReview({tx,matchRef,match:freshMatch,applications,nowClient,db});
+      result={status:paused?'paid_review':'skipped',reason:paused?'FEEDBACK_MISSING':'STALE_MATCH'};
+      return;
+    }
 
     applications.forEach((application) => {
       tx.set(
@@ -702,3 +745,5 @@ exports.processTwoWeeksFeedbackTimeouts = onSchedule(
     return summary;
   }
 );
+
+exports.__test = { belongsToCurrentMatch };

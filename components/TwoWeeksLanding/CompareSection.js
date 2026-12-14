@@ -105,7 +105,7 @@ export default function CompareSection() {
         </div>
 
         <p className="mx-auto mt-5 max-w-3xl break-keep text-center text-xs font-medium leading-6 text-slate-500 md:mt-7 md:text-sm">
-          * 서비스별 운영 방식과 비용은 상품·지역에 따라 달라질 수 있습니다. 투윅스는 현재 오픈 기간 동안 매칭비 없이 운영됩니다.
+          * 서비스별 운영 방식과 비용은 상품·지역에 따라 달라질 수 있습니다. 투윅스는 상호 수락 후 개인별 적용 요금과 보증금을 안내합니다.
         </p>
       </MobileFrame>
     </section>

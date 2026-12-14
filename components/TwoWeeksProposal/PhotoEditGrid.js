@@ -1,5 +1,6 @@
+import { isRegistrationImageCandidate, IMAGE_INPUT_MAX_BYTES } from "../TwoWeeksRegister/registrationUploadPolicy.mjs";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { FiMove, FiPlus, FiStar, FiTrash2 } from "react-icons/fi";
+import { FiAlertCircle, FiCamera, FiMove, FiPlus, FiStar, FiTrash2 } from "react-icons/fi";
 import {
   TWOWEEKS_MAX_PROFILE_PHOTOS,
   TWOWEEKS_MIN_PROFILE_PHOTOS,
@@ -36,7 +37,7 @@ function usePhotoPreview(item) {
   return url;
 }
 
-const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+const MAX_IMAGE_BYTES = IMAGE_INPUT_MAX_BYTES;
 
 function PhotoCard({
   item,
@@ -71,9 +72,7 @@ function PhotoCard({
       <div className="absolute inset-0 bg-gradient-to-t from-black/72 via-black/10 to-transparent" />
 
       {isMain ? <div className="absolute left-3 top-3">
-        <span
-          className="inline-flex items-center gap-1 rounded-full bg-orange-500 px-2.5 py-1 text-[11px] font-black text-white shadow-sm backdrop-blur"
-        >
+        <span className="inline-flex items-center gap-1 rounded-full bg-orange-500 px-2.5 py-1 text-[11px] font-black text-white shadow-sm backdrop-blur">
           <FiStar /> 대표
         </span>
       </div> : null}
@@ -105,6 +104,11 @@ function PhotoCard({
   );
 }
 
+function GuidePill({ tone = "good", children }) {
+  const styles = tone === "good" ? "border-emerald-200 bg-emerald-50 text-emerald-800" : "border-amber-200 bg-amber-50 text-amber-800";
+  return <div className={`rounded-2xl border px-4 py-3 text-[13px] font-semibold leading-6 ${styles}`}>{children}</div>;
+}
+
 export default function PhotoEditGrid({ photos = [], onChange, error }) {
   const inputRef = useRef(null);
   const pointerIndexRef = useRef(null);
@@ -122,14 +126,14 @@ export default function PhotoEditGrid({ photos = [], onChange, error }) {
 
   const appendFiles = (files) => {
     const incoming = Array.from(files || []).filter(Boolean);
-    const invalidType = incoming.find((file) => !["image/jpeg", "image/png", "image/webp"].includes(file.type));
+    const invalidType = incoming.find((file) => !isRegistrationImageCandidate(file));
     if (invalidType) {
       setFileError("JPG, PNG, WEBP 파일만 등록할 수 있습니다.");
       return;
     }
     const tooLarge = incoming.find((file) => file.size > MAX_IMAGE_BYTES);
     if (tooLarge) {
-      setFileError("사진은 파일당 10MB 이하로 등록해주세요.");
+      setFileError("사진 원본은 파일당 50MB 이하로 선택해주세요.");
       return;
     }
     if (safePhotos.length + incoming.length > TWOWEEKS_MAX_PROFILE_PHOTOS) {
@@ -202,6 +206,20 @@ export default function PhotoEditGrid({ photos = [], onChange, error }) {
         }}
       />
 
+      <div className="mb-4 rounded-3xl border border-[#e5ebf4] bg-[#f8fbff] p-4 sm:p-5">
+        <div className="flex items-start gap-3">
+          <span className="mt-0.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-white text-[#3268d9] shadow-sm"><FiCamera size={19} /></span>
+          <div className="min-w-0">
+            <div className="text-sm font-black text-[#193a5a]">프로필 사진은 상대가 나를 판단하는 가장 빠른 정보예요.</div>
+            <p className="mt-1 break-keep text-xs leading-6 text-[#657f9c]">얼굴이 잘 보이는 사진 1장, 전신 또는 분위기 사진 1장, 일상·취미 사진 1장 이상을 추천해요.</p>
+          </div>
+        </div>
+        <div className="mt-4 grid gap-2 sm:grid-cols-2">
+          <GuidePill tone="good">추천 · 얼굴 또렷한 단독 사진 / 자연스러운 전신 사진 / 취미나 일상이 드러나는 최근 사진</GuidePill>
+          <GuidePill tone="bad">주의 · 단체사진 / 과한 필터 / 얼굴이 가려진 사진 / 풍경만 있는 사진 / 오래된 사진</GuidePill>
+        </div>
+      </div>
+
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
         {safePhotos.map((item, index) => (
           <PhotoCard
@@ -235,7 +253,7 @@ export default function PhotoEditGrid({ photos = [], onChange, error }) {
             <div className="mb-3 flex h-10 w-10 items-center justify-center rounded-full bg-zinc-100 text-xl text-zinc-500">
               <FiPlus />
             </div>
-            <div className="text-sm font-black leading-5 text-zinc-950">사진 추가</div>
+            <div className="text-sm font-black leading-5 text-zinc-950">사진 선택하기</div>
             <div className="mt-1 text-xs leading-5 text-zinc-400">최소 3장 · 최대 5장</div>
           </button>
         ) : null}
@@ -243,6 +261,7 @@ export default function PhotoEditGrid({ photos = [], onChange, error }) {
 
       <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs leading-5 text-zinc-500">
         <span>사진을 드래그하여 순서를 변경할 수 있습니다. 첫 사진이 대표사진입니다.</span>
+        <span className="inline-flex items-center gap-1 text-[#637b98]"><FiAlertCircle /> 대표사진이 가장 먼저 보입니다.</span>
         <span className={cx(
           "rounded-full px-2.5 py-1 font-black",
           safePhotos.length >= TWOWEEKS_MIN_PROFILE_PHOTOS

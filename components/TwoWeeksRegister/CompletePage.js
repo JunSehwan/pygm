@@ -25,8 +25,8 @@ export default function TwoWeeksCompletePage() {
   const dashboardToken = router.query.token ? String(router.query.token) : "";
   const dashboardHref =
     applicationId && dashboardToken
-      ? `${TWOWEEKS_DASHBOARD_PATH}?aid=${encodeURIComponent(applicationId)}&token=${encodeURIComponent(dashboardToken)}`
-      : TWOWEEKS_DASHBOARD_PATH;
+      ? `${TWOWEEKS_DASHBOARD_PATH}?aid=${encodeURIComponent(applicationId)}&token=${encodeURIComponent(dashboardToken)}&section=my&tab=status`
+      : `${TWOWEEKS_DASHBOARD_PATH}?section=my&tab=status`;
   const gender = router.query.gender ? String(router.query.gender) : "";
   const depositPolicy = router.query.depositPolicy ? String(router.query.depositPolicy) : "";
   const isFemaleWaived = gender === "female" && depositPolicy === "waived";
@@ -83,7 +83,7 @@ export default function TwoWeeksCompletePage() {
               </div>
 
               <p className="mt-7 break-keep border-t border-slate-100 pt-5 text-[12px] font-semibold leading-5 text-slate-400">
-                서로의 시간을 보호하기 위해 확정된 바이트소개팅의 당일 취소·무단 불참이 반복될 경우 이후 매칭이 제한될 수 있습니다.
+                가입 시에는 입금할 필요가 없어요. 두 분이 소개를 수락하면 적용 이용료·보증금과 필요 금액을 안내합니다.
               </p>
             </section>
           </div>
@@ -119,7 +119,7 @@ export default function TwoWeeksCompletePage() {
 
             <p className="mt-7 max-w-[560px] break-keep text-md leading-9 text-zinc-400 md:text-lg">
               신청 완료 문자에 포함된 개인 링크로 신청 현황을 확인할 수 있습니다.<br/>
-              입금 후 프로필에 문제가 없으면 신청 완료 문자로 안내드립니다.<br/>
+              프로필 검토 후 소개 가능 상태가 되면 안내드립니다.<br/>
               인원모집 후, 매칭이 시작될 때 별도로 문자 안내드립니다.
             </p>
 
@@ -144,7 +144,7 @@ export default function TwoWeeksCompletePage() {
             <div className="divide-y divide-white/10">
               <StatusRow icon={<FiUser />} label="상태" value="신청 완료" />
               <StatusRow icon={<FiMessageCircle />} label="신청 완료 문자" value="개인 조회 링크 포함" />
-              <StatusRow icon={<FiCreditCard />} label="예치금 확인" value="입금 확인 전" />
+              <StatusRow icon={<FiCreditCard />} label="이용료·보증금" value="상호 수락 후 안내" />
               <StatusRow icon={<FiMessageCircle />} label="문의" value="카카오톡 채널 가능" />
             </div>
 

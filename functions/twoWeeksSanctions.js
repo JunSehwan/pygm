@@ -2,7 +2,8 @@ const { onCall, HttpsError } = require("firebase-functions/v2/https");
 const { onSchedule } = require("firebase-functions/v2/scheduler");
 const admin = require("firebase-admin");
 const { isAdminUid } = require("./twoWeeksCallerAuth");
-const { isParticipationEligible } = require("./twoWeeksDepositPolicy");
+const { isPolicyActiveForApplication, isAdminDepositWaived, PRICES } = require("./twoWeeksBillingPolicy");
+const { getBalance, isParticipationEligible } = require("./twoWeeksDepositPolicy");
 const { hasMatchingEligibleTwoWeeksProfilePhotos } = require("./twoWeeksProfilePhotoPolicy");
 const { isMatchingRestricted, recommendSanction } = require("./twoWeeksSanctionPolicy");
 
@@ -38,16 +39,14 @@ function canReturnToPool(application = {}) {
     !application?.currentProposal?.matchId &&
     !application?.currentProposal?.candidateApplicationId &&
     hasMatchingEligibleTwoWeeksProfilePhotos(application) &&
-    isParticipationEligible(application.deposit || {}) &&
     !isMatchingRestricted(application)
   );
 }
 
-function buildRequiredDepositPatch(application = {}, adminUid = "", nowClient = "") {
+function buildRequiredDepositPatch(application = {}, adminUid = "", nowClient = "", requiredBalance = PRICES.male.deposit) {
   const deposit = application.deposit || {};
-  const requiredBalance = Math.max(1, Number(deposit.requiredBalance || deposit.amount || 30000));
-  const balance = Math.max(0, Number(deposit.balance || 0));
-  const eligible = balance >= requiredBalance && deposit.status === "confirmed";
+  const balance = getBalance(deposit);
+  const eligible = balance >= requiredBalance;
   return {
     "deposit.policy": "required",
     "deposit.waived": false,
@@ -64,17 +63,17 @@ function buildRequiredDepositPatch(application = {}, adminUid = "", nowClient = 
   };
 }
 
-function buildWaivedDepositPatch(adminUid = "", nowClient = "") {
+function buildWaivedDepositPatch(deposit, adminUid, nowClient, policySource = "admin_waiver") {
   return {
     "deposit.policy": "waived",
     "deposit.status": "waived",
     "deposit.waived": true,
     "deposit.amount": 0,
     "deposit.requiredBalance": 0,
-    "deposit.balance": 0,
+    "deposit.balance": getBalance(deposit),
     "deposit.topUpRequiredAmount": 0,
     "deposit.participationEligible": true,
-    "deposit.policySource": "admin_waiver",
+    "deposit.policySource": policySource,
     "deposit.policyUpdatedAt": admin.firestore.FieldValue.serverTimestamp(),
     "deposit.policyUpdatedAtClient": nowClient,
     "deposit.policyUpdatedByUid": adminUid,
@@ -147,10 +146,36 @@ const manageTwoWeeksMemberSanction = onCall(
         next = { ...current, status: "released", restrictedUntil: null, restrictionRemainingRounds: 0, needsAdminReview: false, exceptionActive: false };
       } else if (action === "exception") {
         next = { ...current, status: "exception", restrictedUntil: null, restrictionRemainingRounds: 0, needsAdminReview: false, exceptionActive: true };
-      } else if (action === "require_deposit") {
-        patch = { ...patch, ...buildRequiredDepositPatch(application, adminUid, nowClient) };
-      } else if (action === "waive_deposit") {
-        patch = { ...patch, ...buildWaivedDepositPatch(adminUid, nowClient) };
+      } else if (["require_deposit", "waive_deposit"].includes(action)) {
+        const currentMatchId = application.currentProposal?.matchId;
+        const currentMatch = currentMatchId
+          ? await tx.get(db.collection("twoweeksMatches").doc(currentMatchId))
+          : null;
+        const currentMatchData = currentMatch?.data() || {};
+        if (currentMatchData.paymentGate?.phase === "before_schedule" &&
+            !["cancelled", "canceled", "completed", "schedule_expired", "failed", "withdrawn"].includes(currentMatchData.status)) {
+          throw new HttpsError("failed-precondition", "입금액이 결정된 만남이 종료된 후 보증금 정책을 변경해주세요.");
+        }
+        const deposit = application.deposit || {};
+        if (deposit.status === "refund_requested" ||
+            ["requested", "pending", "reviewing", "approved", "processing"].includes(deposit.refundRequest?.status) ||
+            Number(deposit.reviewHoldAmount || 0) > 0 || Number(deposit.pendingDeductionAmount || 0) > 0) {
+          throw new HttpsError("failed-precondition", "보증금 반환 또는 차감 검토 완료 후 정책을 변경해주세요.");
+        }
+        if (action === "waive_deposit") {
+          patch = buildWaivedDepositPatch(deposit, adminUid, nowClient);
+        } else if (application.basic?.gender === "female") {
+          const config = await tx.get(db.collection("twoweeksSettings").doc("billingPolicy"));
+          if (isPolicyActiveForApplication(config.data() || {}, application)) {
+            patch = buildRequiredDepositPatch(application, adminUid, nowClient, PRICES.female.deposit);
+          } else if (isAdminDepositWaived(application)) {
+            patch = buildWaivedDepositPatch(deposit, adminUid, nowClient, "female_default_2026");
+          } else {
+            throw new HttpsError("failed-precondition", "기존 여성 회원의 기본 보증금 면제 정책이 적용됩니다.");
+          }
+        } else {
+          patch = buildRequiredDepositPatch(application, adminUid, nowClient);
+        }
       }
 
       next = {
@@ -185,19 +210,19 @@ const manageTwoWeeksMemberSanction = onCall(
         patch.matchingAvailability = "active";
         patch.matchingPauseReason = admin.firestore.FieldValue.delete();
       } else if (["release", "exception"].includes(action) && !isParticipationEligible(preview.deposit)) {
-        patch.matchingStatus = "paused";
-        patch.nextRoundStatus = "top_up_required";
-        patch.matchingAvailability = "paused";
-        patch.matchingPauseReason = "top_up_required";
+        // Introductions are free; only gate schedule selection after mutual acceptance.
+        patch.matchingStatus = "not_started";
+        patch.nextRoundStatus = "ready";
+        patch.matchingAvailability = "active";
+        patch.matchingPauseReason = admin.firestore.FieldValue.delete();
       } else if (action === "require_deposit" && !isParticipationEligible(preview.deposit)) {
-        patch.matchingStatus = "paused";
-        patch.nextRoundStatus = "top_up_required";
-        patch.matchingAvailability = "paused";
-        patch.matchingPauseReason = "top_up_required";
+        patch.nextRoundStatus = "ready";
+        patch.matchingAvailability = "active";
+        patch.matchingPauseReason = admin.firestore.FieldValue.delete();
       }
 
       patch.updatedAt = admin.firestore.FieldValue.serverTimestamp();
-      tx.set(applicationRef, patch, { merge: true });
+      tx.update(applicationRef, patch);
       tx.set(eventRef, {
         applicationId,
         type,

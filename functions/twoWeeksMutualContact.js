@@ -45,17 +45,10 @@ function hasContactShareConsent(feedback = {}) {
 
 function isMutualInterest(match = {}, participantIds = [], feedbacks = match?.feedbacks || {}) {
   if (participantIds.length !== 2) return false;
-
-  if (
-    safeString(match?.connectionOutcome?.status) === "mutual_connected" ||
-    match?.connectionOutcome?.mutualContactConsent === true ||
-    match?.feedbackSummary?.mutualContactConsent === true ||
-    match?.feedbackSummary?.mutualInterest === true ||
-    safeString(match?.contactOpenStatus) === "mutual_open"
-  ) {
-    return true;
-  }
-
+  // A cached match summary or legacy "mutual_open" flag is not consent.
+  // Require both actual private (or verified legacy) feedback choices before
+  // returning a counterpart's phone number. Old flags may survive a later
+  // issue review, migration, or aborted workflow.
   return participantIds.every((applicationId) => hasContactShareConsent(feedbacks?.[applicationId] || {}));
 }
 
@@ -71,7 +64,7 @@ const getTwoWeeksMutualContact = onCall(
       throw new HttpsError("invalid-argument", "연락처 확인 정보가 필요합니다.");
     }
 
-    await assertApplicationOwner(request, viewerApplicationId, { allowAdmin: false });
+    await assertApplicationOwner(request, viewerApplicationId, { allowAdmin: false, allowQaAdmin: true });
 
     const db = admin.firestore();
     const [viewerSnap, matchSnap] = await Promise.all([
@@ -153,4 +146,4 @@ const getTwoWeeksMutualContact = onCall(
   }
 );
 
-module.exports = { getTwoWeeksMutualContact };
+module.exports = { getTwoWeeksMutualContact, __test: { isMutualInterest, hasContactShareConsent } };

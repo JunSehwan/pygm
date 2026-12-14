@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { formatWon } from "../TwoWeeksShared/depositPolicy";
 
 const REASON_OPTIONS = [
-  { value: "deposit_burden", label: "예치금이 부담돼서" },
+  { value: "deposit_burden", label: "만남 보증금이 부담돼서" },
   { value: "service_unclear", label: "서비스 방식이 아직 잘 이해되지 않아서" },
   { value: "privacy_concern", label: "개인정보가 걱정돼서" },
   { value: "personal_circumstances", label: "다른 인연/사정이 생겨서" },
@@ -56,6 +56,8 @@ export default function WithdrawalModal({
   onClose,
   onLoadPreview,
   onSubmit,
+  onRequestOtp,
+  onVerifyOtp,
 }) {
   const [preview, setPreview] = useState(null);
   const [previewLoading, setPreviewLoading] = useState(false);
@@ -66,6 +68,11 @@ export default function WithdrawalModal({
   const [bankName, setBankName] = useState("");
   const [accountNumber, setAccountNumber] = useState("");
   const [confirmed, setConfirmed] = useState(false);
+  const [withdrawalChallenge, setWithdrawalChallenge] = useState(null);
+  const [withdrawalCode, setWithdrawalCode] = useState("");
+  const [otpVerifiedAt, setOtpVerifiedAt] = useState(0);
+  const [otpBusy, setOtpBusy] = useState(false);
+  const [otpNotice, setOtpNotice] = useState("");
 
   const accountHolder = String(application?.basic?.name || "").trim();
   const committedMatch = preview?.activeMatch?.phase === "committed_meeting";
@@ -98,6 +105,11 @@ export default function WithdrawalModal({
     setBankName("");
     setAccountNumber("");
     setConfirmed(false);
+    setWithdrawalChallenge(null);
+    setWithdrawalCode("");
+    setOtpVerifiedAt(0);
+    setOtpBusy(false);
+    setOtpNotice("");
 
     Promise.resolve(onLoadPreview?.())
       .then((result) => {
@@ -139,6 +151,50 @@ export default function WithdrawalModal({
 
   if (!open) return null;
 
+  const requestWithdrawalCode = async () => {
+    if (otpBusy) return;
+    setOtpBusy(true);
+    setError("");
+    setOtpNotice("");
+    setWithdrawalChallenge(null);
+    setWithdrawalCode("");
+    setOtpVerifiedAt(0);
+    try {
+      const result = await onRequestOtp?.();
+      if (!result?.challengeId) throw new Error("인증번호를 요청하지 못했어요.");
+      setWithdrawalChallenge(result);
+      if (result.testMode === true) setWithdrawalCode("000000");
+      setOtpNotice(result.testMode === true ? "테스트 인증번호가 입력됐어요. 인증 완료를 눌러주세요." : "가입한 휴대전화로 인증번호를 보냈어요.");
+    } catch (otpError) {
+      setError(otpError?.message || "인증번호 요청에 실패했어요.");
+    } finally {
+      setOtpBusy(false);
+    }
+  };
+  const verifyWithdrawalCode = async () => {
+    if (otpBusy) return;
+    if (!withdrawalChallenge?.challengeId || withdrawalCode.length !== 6) {
+      setError("인증번호 6자리를 확인해주세요."); return;
+    }
+    if (withdrawalChallenge.expiresAt && Date.now() > Number(withdrawalChallenge.expiresAt)) {
+      setWithdrawalChallenge(null);
+      setError("인증번호가 만료됐어요. 다시 요청해주세요."); return;
+    }
+    setOtpBusy(true);
+    setError("");
+    try {
+      await onVerifyOtp?.({ code: withdrawalCode, challengeId: withdrawalChallenge.challengeId });
+      setOtpVerifiedAt(Date.now());
+      setWithdrawalChallenge(null);
+      setWithdrawalCode("");
+      setOtpNotice("휴대전화 재인증이 완료됐어요. 5분 안에 탈퇴를 요청해주세요.");
+    } catch (otpError) {
+      setError(otpError?.message || "인증번호가 일치하지 않아요.");
+    } finally {
+      setOtpBusy(false);
+    }
+  };
+
   const handleSubmit = async () => {
     setError("");
     if (!preview) {
@@ -150,11 +206,16 @@ export default function WithdrawalModal({
       return;
     }
     if (needsAccount && (!bankName.trim() || accountNumber.replace(/[^0-9]/g, "").length < 6)) {
-      setError("예치금을 반환받을 은행과 계좌번호를 확인해주세요.");
+      setError("만남 보증금을 반환받을 은행과 계좌번호를 확인해주세요.");
       return;
     }
     if (!confirmed) {
-      setError("탈퇴 및 예치금 처리 안내를 확인해주세요.");
+      setError("탈퇴 및 만남 보증금 처리 안내를 확인해주세요.");
+      return;
+    }
+    if (!otpVerifiedAt || Date.now() - otpVerifiedAt > 5 * 60 * 1000) {
+      setOtpVerifiedAt(0);
+      setError("안전을 위해 휴대전화 인증번호로 본인 확인을 다시 진행해주세요.");
       return;
     }
 
@@ -210,7 +271,7 @@ export default function WithdrawalModal({
 
         {previewLoading ? (
           <div className="mt-6 rounded-xl bg-[#f0f2f5] px-4 py-8 text-center text-[13px] font-semibold text-[#65676b]">
-            진행 중인 매칭과 예치금을 확인하고 있습니다.
+            진행 중인 매칭과 만남 보증금을 확인하고 있습니다.
           </div>
         ) : (
           <div className="mt-5 grid gap-5">
@@ -229,9 +290,9 @@ export default function WithdrawalModal({
                           setConfirmed(false);
                         }}
                         title="현재 만남까지 진행 후 탈퇴"
-                        description="현재 상대와 일정은 그대로 유지하고, 이후 매칭만 중단합니다. 만남 정리가 끝나면 탈퇴와 예치금 반환 요청으로 자동 전환됩니다."
+                        description="현재 상대와 일정은 그대로 유지하고, 이후 매칭만 중단합니다. 만남 정리가 끝나면 탈퇴와 만남 보증금 반환 요청으로 자동 전환됩니다."
                       />
-                      <ChoiceCard
+                      {preview.availableModes?.includes("cancel_and_withdraw") && <ChoiceCard
                         checked={mode === "cancel_and_withdraw"}
                         onChange={() => {
                           setMode("cancel_and_withdraw");
@@ -240,14 +301,14 @@ export default function WithdrawalModal({
                         title="지금 만남을 취소하고 탈퇴"
                         description={`상대방에게 취소 사실을 안내하고 현재 만남을 종료합니다. ${cancellation.policyLabel || "취소 정책"}이 적용됩니다.`}
                         warning={`${formatWon(deductionAmount || cancellation.deductionAmount || 0)} 차감 · ${formatWon(cancellation.refundableAmount || 0)} 반환 예정`}
-                      />
+                      />}
                     </div>
                   </div>
                 ) : proposalMatch ? (
                   <div className="rounded-xl border border-amber-200 bg-amber-50 p-4">
                     <div className="text-[14px] font-bold text-amber-900">현재 제안은 거절 처리됩니다</div>
                     <p className="mt-1 break-keep text-[12px] font-semibold leading-5 text-amber-800">
-                      제안 단계이므로 예치금 차감은 없습니다. 상대방에게는 이번 매칭이 진행되지 않는다고 안내합니다.
+                      제안 단계이므로 만남 보증금 차감은 없습니다. 상대방에게는 이번 매칭이 진행되지 않는다고 안내합니다.
                     </p>
                   </div>
                 ) : (
@@ -258,7 +319,7 @@ export default function WithdrawalModal({
 
                 <div className="rounded-xl border border-[#dfe3e8] bg-white p-4">
                   <div className="flex items-center justify-between gap-3">
-                    <span className="text-[13px] font-bold text-[#65676b]">현재 예치금</span>
+                    <span className="text-[13px] font-bold text-[#65676b]">현재 만남 보증금</span>
                     <b className="text-[16px] text-[#1c1e21]">{formatWon(preview.balance || 0)}</b>
                   </div>
                   {mode === "cancel_and_withdraw" ? (
@@ -275,7 +336,7 @@ export default function WithdrawalModal({
                   ) : (
                     <p className="mt-2 break-keep text-[12px] font-semibold leading-5 text-[#65676b]">
                       {mode === "after_current_match"
-                        ? "현재 만남 중 예치금 변동이 없다면 위 잔액이 반환됩니다. 최종 금액은 만남 종료 후 확정됩니다."
+                        ? "현재 만남 중 만남 보증금 변동이 없다면 위 잔액이 반환됩니다. 최종 금액은 만남 종료 후 확정됩니다."
                         : preview.unresolvedReview
                           ? "운영자 확인이 필요한 기록이 있어 확인 후 반환 가능 금액을 안내합니다."
                           : preview.refundAlreadyRequested
@@ -322,7 +383,7 @@ export default function WithdrawalModal({
 
                 {needsAccount ? (
                   <div>
-                    <div className="text-[14px] font-bold text-[#1c1e21]">예치금 반환 계좌</div>
+                    <div className="text-[14px] font-bold text-[#1c1e21]">만남 보증금 반환 계좌</div>
                     <p className="mt-1 text-[12px] font-semibold leading-5 text-[#65676b]">
                       신청자 본인 명의 계좌만 입력할 수 있습니다.
                     </p>
@@ -362,10 +423,26 @@ export default function WithdrawalModal({
                     {mode === "after_current_match"
                       ? "현재 만남은 그대로 진행되고 이후 탈퇴가 완료되며, 다음 매칭은 지금부터 중단되는 점을 확인했습니다."
                       : mode === "cancel_and_withdraw"
-                        ? `현재 만남 취소, 상대방 안내, 예치금 ${formatWon(deductionAmount)} 차감 후 탈퇴되는 점을 확인했습니다.`
+                        ? `현재 만남 취소, 상대방 안내, 만남 보증금 ${formatWon(deductionAmount)} 차감 후 탈퇴되는 점을 확인했습니다.`
                         : "탈퇴 후 신청현황 조회와 매칭 재개가 불가능하며, 재이용 시 새로 신청·심사해야 하는 점을 확인했습니다."}
                   </span>
                 </label>
+
+                <section className="rounded-xl border border-solid border-[#cad9ed] bg-[#f6f9fe] p-4" aria-label="탈퇴 전 휴대전화 본인 재인증">
+                  <h3 className="text-[14px] font-bold text-[#163b69]">마지막으로 본인 확인</h3>
+                  <p className="mt-1 break-keep text-[12px] leading-5 text-[#5a7392]">회원 탈퇴는 되돌리기 어려워요. 가입한 번호로 인증번호를 다시 확인한 뒤 처리합니다.</p>
+                  <div className="mt-3 flex items-center gap-2">
+                    <button type="button" onClick={requestWithdrawalCode} disabled={submitting || otpBusy} className="h-11 rounded-xl border border-solid border-[#9dbbe5] bg-white px-4 text-[13px] font-bold text-[#2364bc] disabled:opacity-50">{otpBusy ? "확인 중..." : otpVerifiedAt ? "다시 인증하기" : "인증번호 받기"}</button>
+                    {otpVerifiedAt ? <span className="text-[12px] font-bold text-[#2b8c67]">인증 완료</span> : null}
+                  </div>
+                  {withdrawalChallenge && !otpVerifiedAt ? (
+                    <div className="mt-3 flex gap-2">
+                      <input value={withdrawalCode} onChange={(event) => setWithdrawalCode(event.target.value.replace(/[^0-9]/g, "").slice(0, 6))} placeholder="인증번호 6자리" inputMode="numeric" maxLength={6} autoComplete="one-time-code" aria-label="휴대전화 인증번호" className="h-11 min-w-0 flex-1 rounded-xl border border-solid border-[#bdcfe5] bg-white px-3 text-[14px] font-semibold outline-none focus:border-[#326bda]" />
+                      <button type="button" onClick={verifyWithdrawalCode} disabled={otpBusy || withdrawalCode.length !== 6} className="rounded-xl bg-[#326bda] px-4 text-[13px] font-bold text-white disabled:opacity-40">인증 완료</button>
+                    </div>
+                  ) : null}
+                  {otpNotice ? <p role="status" className="mt-2 break-keep text-[12px] leading-5 text-[#3d678e]">{otpNotice}</p> : null}
+                </section>
 
                 <div className="flex gap-2">
                   <button
@@ -379,7 +456,7 @@ export default function WithdrawalModal({
                   <button
                     type="button"
                     onClick={handleSubmit}
-                    disabled={submitting || previewLoading}
+                    disabled={submitting || previewLoading || otpBusy || !otpVerifiedAt}
                     className="h-12 flex-[1.4] rounded-xl bg-[#1c1e21] px-4 text-[14px] font-bold text-white disabled:cursor-not-allowed disabled:opacity-40"
                   >
                     {primaryLabel}

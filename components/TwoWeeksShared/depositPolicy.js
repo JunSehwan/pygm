@@ -1,32 +1,18 @@
-export const TWOWEEKS_DEPOSIT_AMOUNT = 30000;
-export const TWOWEEKS_DEPOSIT_PRESET_AMOUNTS = [20000, 30000];
+export const TWOWEEKS_DEPOSIT_AMOUNT = 20000;
+export const TWOWEEKS_DEPOSIT_PRESET_AMOUNTS = [0, 10000, 20000];
 export const TWOWEEKS_DEPOSIT_BANK = {
-  bankName: "하나은행",
-  accountNumber: "112-891138-99107",
+  bankName: "신한은행",
+  accountNumber: "110-650-812563",
   accountHolder: "전세환",
 };
 
+// User-facing cancellation amounts are fixed caps, not percentages of the original deposit.
+// Existing 30,000-won ledger balances are retained; new male standard is 20,000 won.
 export const TWOWEEKS_DEPOSIT_DEDUCTION_POLICY = {
-  afterMutualAcceptBeforeScheduleConfirmed: {
-    rate: 0.3,
-    amount: 9000,
-    label: "양쪽 수락 후 일정·장소 확정 전 취소",
-  },
-  afterScheduleConfirmedUntilDayBefore: {
-    rate: 0.5,
-    amount: 15000,
-    label: "일정·장소 확정 후 만남 전날까지 취소",
-  },
-  sameDayCancel: {
-    rate: 1,
-    amount: 30000,
-    label: "만남 당일 00:00 이후 취소",
-  },
-  noShow: {
-    rate: 1,
-    amount: 30000,
-    label: "노쇼(무단 불참)",
-  },
+  afterMutualAcceptBeforeScheduleConfirmed: { amount: 0, label: "최종 일정·장소 확정 전 취소" },
+  afterScheduleConfirmedUntilDayBefore: { amount: 0, label: "만남 시작 24시간 전까지 취소·일정 변경" },
+  sameDayCancel: { amount: 10000, label: "만남 시작 24시간 이내 일방 취소" },
+  noShow: { amount: 20000, label: "관리자 확인 후 무단 노쇼" },
 };
 
 export function normalizeDepositAmount(value, fallback = TWOWEEKS_DEPOSIT_AMOUNT) {
@@ -64,7 +50,8 @@ export function getDepositDeductionPolicy(depositOrAmount = {}) {
       key,
       {
         ...policy,
-        amount: Math.min(requiredBalance, Math.round(requiredBalance * Number(policy.rate || 0))),
+        amount: key === "sameDayCancel" && requiredBalance === 10000 ? 5000
+          : Math.min(requiredBalance, Math.max(0, Number(policy.amount || 0))),
       },
     ])
   );
@@ -82,6 +69,7 @@ export function getDepositPolicySnapshot(depositOrAmount = {}) {
       policy.afterMutualAcceptBeforeScheduleConfirmed.amount,
     cancellationAfterScheduleConfirmedUntilDayBeforeDeduction:
       policy.afterScheduleConfirmedUntilDayBefore.amount,
+    cancellationWithin24HoursDeduction: policy.sameDayCancel.amount,
     sameDayCancellationDeduction: policy.sameDayCancel.amount,
     noShowDeduction: policy.noShow.amount,
     topUpRequiredBeforeNextMatching: requiredBalance > 0,
@@ -92,7 +80,6 @@ export function getDepositPolicySnapshot(depositOrAmount = {}) {
 }
 
 export function getDepositBalance(deposit = {}) {
-  if (isDepositWaived(deposit)) return 0;
   const explicit = Number(deposit?.balance);
   if (Number.isFinite(explicit) && explicit >= 0) return explicit;
 

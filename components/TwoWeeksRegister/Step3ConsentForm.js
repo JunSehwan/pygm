@@ -8,7 +8,6 @@ import { FieldError } from "./FormControls";
 import { cx } from "./helpers";
 
 export default function Step3ConsentForm({ form, setForm, errors, onSubmit, submitting }) {
-  const femaleFirstCohort = form.gender === "female";
   const allKeys = [...REQUIRED_CONSENTS, ...OPTIONAL_CONSENTS].map((item) => item.key);
   const allChecked = allKeys.every((key) => form.consents?.[key]);
 
@@ -130,21 +129,14 @@ export default function Step3ConsentForm({ form, setForm, errors, onSubmit, subm
               {REQUIRED_CONSENTS.map((item) => (
                 <AgreementRow
                   key={item.key}
-                  item={femaleFirstCohort && item.key === "noShowDeposit"
-                    ? {
-                        ...item,
-                        title: "[필수] 취소·노쇼 및 계정 제재 정책 동의",
-                        summary: "여성 1기 예치금은 면제되며, 확정된 바이트소개팅의 반복 당일 취소·무단 불참 시 이후 매칭이 제한될 수 있습니다.",
-                        detail: "여성 1기 회원은 예치금 입금 없이 참여합니다. 제안 거절이나 일정 확정 전 취소에는 계정 제재가 없으며, 확정된 바이트소개팅의 당일 취소 또는 무단 불참은 운영자 확인을 거쳐 경고·다음 회차 제한·30일 제한이 적용될 수 있습니다. 질병·사고·가족문제 등 불가피한 사유는 운영자가 예외 처리할 수 있고, 자동 탈퇴시키지 않습니다. 노쇼 이력이 발생한 면제회원은 운영자 판단으로 이후 예치금 필수회원으로 전환될 수 있습니다.",
-                      }
-                    : item}
+                  item={item}
                   checked={form.consents?.[item.key]}
                   onChange={(value) => setConsent(item.key, value)}
                 />
               ))}
             </div>
 
-            <div className="mt-4 pt-2 text-sm font-bold text-slate-500">선택 동의 (1/1)</div>
+            <div className="mt-4 pt-2 text-sm font-bold text-slate-500">선택 동의</div>
             <div className="mt-2">
               {OPTIONAL_CONSENTS.map((item) => (
                 <AgreementRow key={item.key} item={item} checked={form.consents?.[item.key]} onChange={(value) => setConsent(item.key, value)} />
@@ -172,16 +164,7 @@ export default function Step3ConsentForm({ form, setForm, errors, onSubmit, subm
 
         <aside className="space-y-6">
           <ProfilePreviewCard form={form} />
-          {femaleFirstCohort ? (
-            <div className="rounded-3xl border border-blue-100 bg-blue-50 p-6">
-              <div className="text-sm font-black text-blue-900">여성 1기 예치금 면제</div>
-              <p className="mt-2 break-keep text-sm font-semibold leading-6 text-blue-800">
-                별도 입금 없이 프로필 검토 후 매칭이 진행됩니다. 확정된 바이트소개팅의 당일 취소·무단 불참은 계정 제재 정책으로 관리합니다.
-              </p>
-            </div>
-          ) : (
-            <DepositPolicyCard />
-          )}
+          <DepositPolicyCard />
         </aside>
       </div>
     </main>

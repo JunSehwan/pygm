@@ -19,26 +19,48 @@ function safeString(value = "") {
 }
 
 function isDepositEligible(application = {}) {
-  return isParticipationEligible(application?.deposit || {});
+  const deposit = application?.deposit || {};
+  if (application.billingBenefits?.lastPaidPolicyVersion === 'twoweeks_billing_2026_11_v1' &&
+      !['refund_requested','refunded'].includes(deposit.status) &&
+      !['requested','pending','processing','approved'].includes(deposit.refundRequest?.status) &&
+      !Number(deposit.reviewHoldAmount || 0)) return true;
+  if (isParticipationEligible(deposit)) return true;
+  if (deposit.status === "topup_required" && Number(deposit.topUpRequiredAmount || 0) > 0) return true;
+  return deposit.status === "pending" &&
+    Number(deposit.totalDeducted || 0) === 0 &&
+    ["later", "not_requested", ""].includes(String(deposit.requestStage || ""));
 }
 
-function hasActiveMatch(application = {}) {
-  const matchingStatus = safeString(application?.matchingStatus);
-  const activeStatuses = new Set(["proposed", "accepted", "mutualAccepted", "confirmed"]);
-  if (activeStatuses.has(matchingStatus)) return true;
+const ACTIVE_MATCHING = new Set(["proposed", "accepted", "mutualAccepted", "confirmed"]);
+const CLOSED_MATCHING = new Set(["completed", "declined", "cancelled", "canceled", "expired", "proposal_expired", "schedule_expired", "counterpart_expired", "failed"]);
+const CLOSED_MATCH_RECORD = new Set(["completed", "cancelled", "canceled", "declined", "expired"]);
 
+async function assertNoActiveMatch(db, application = {}) {
+  const matchingStatus = safeString(application?.matchingStatus);
+  if (ACTIVE_MATCHING.has(matchingStatus)) {
+    throw new HttpsError("failed-precondition", "진행 중인 매칭이 있어 상태를 변경할 수 없습니다.");
+  }
   const proposal = application?.currentProposal || {};
-  return Boolean(proposal?.matchId || proposal?.candidateApplicationId);
+  const existingMatchId = safeString(proposal?.matchId);
+  if (!existingMatchId && !proposal?.candidateApplicationId) return;
+  // 완료 후 남은 구형 currentProposal을 무조건 진행 중이라고 판정하던 문제.
+  // 매칭 원본이 실제로 종료됐고 본인이 참여했을 때에만 정리합니다.
+  if (!CLOSED_MATCHING.has(matchingStatus) || !existingMatchId) {
+    throw new HttpsError("failed-precondition", "이전 소개의 종료 여부를 확인할 수 없습니다. 관리자에게 문의해주세요.");
+  }
+  const snapshot = await db.collection("twoweeksMatches").doc(existingMatchId).get();
+  const record = snapshot.exists ? snapshot.data() || {} : null;
+  const isParticipant = record && [record.maleApplicationId, record.femaleApplicationId]
+    .some((id) => String(id || "") === String(application.id || ""));
+  if (!isParticipant || !CLOSED_MATCH_RECORD.has(safeString(record.status).toLowerCase())) {
+    throw new HttpsError("failed-precondition", "이전 소개가 종료된 것으로 확인되지 않습니다. 관리자에게 문의해주세요.");
+  }
 }
 
 function assertCanResume(application = {}) {
-  if (hasActiveMatch(application)) {
-    throw new HttpsError("failed-precondition", "진행 중인 매칭이 있어 상태를 변경할 수 없습니다.");
-  }
 
   const nextRoundStatus = safeString(application?.nextRoundStatus);
   const blockedStatuses = new Set([
-    "top_up_required",
     "refund_requested",
     "refunded",
     "feedback_overdue",
@@ -50,7 +72,7 @@ function assertCanResume(application = {}) {
   }
 
   if (!isDepositEligible(application)) {
-    throw new HttpsError("failed-precondition", "다음 매칭을 위해 예치금을 먼저 확인해주세요.");
+    throw new HttpsError("failed-precondition", "상호 수락 후 일정 조율 전에 보증금을 확인해주세요.");
   }
 
   if (isMatchingRestricted(application)) {
@@ -91,9 +113,7 @@ const setTwoWeeksMatchingAvailability = onCall(
 
     const application = { id: snap.id, ...snap.data() };
 
-    if (hasActiveMatch(application)) {
-      throw new HttpsError("failed-precondition", "진행 중인 매칭이 있어 상태를 변경할 수 없습니다.");
-    }
+    await assertNoActiveMatch(db, application);
 
     const nowClient = new Date().toISOString();
 
@@ -121,6 +141,13 @@ const setTwoWeeksMatchingAvailability = onCall(
           matchingStatus: "not_started",
           nextRoundStatus: "ready",
           matchingAvailability: "active",
+          // Keep completed meeting history in twoweeksMatches and only clear
+          // the finished application's transient proposal/schedule fields.
+          currentProposal: admin.firestore.FieldValue.delete(),
+          schedule: admin.firestore.FieldValue.delete(),
+          scheduleStatus: "not_started",
+          meetingStatus: "not_started",
+          photoRevealStatus: "hidden",
           matchingPauseReason: admin.firestore.FieldValue.delete(),
           ...(hadMutualConnection ? { lastMutualContactMatchId: contactMatchId } : {}),
           ...(contactWasOpen

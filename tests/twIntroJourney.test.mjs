@@ -45,3 +45,43 @@ test("incomplete feedback not history",()=>assert.equal(summaryPastMatch(match("
 test("Seoul date midnight",()=>assert.equal(getSeoulDay(Date.parse("2026-10-21T16:00:00Z")),getSeoulDay(Date.parse("2026-10-22T01:00:00+09:00"))));
 
 test("null application after refresh is safe",()=>assert.equal(resolveIntroJourney({application:null}).phase,"loading"));
+
+test('my result stays pending after submitting first, even if next round already says ready', () => {
+  const application = app({
+    currentProposal: {}, lastCompletedMatchId: 'm', matchingStatus: 'not_started', nextRoundStatus: 'ready',
+    lastFeedback: {matchId:'m',status:'completed',meetingResult:'met'},
+  });
+  const bestMatch = {match:match('completed',{feedbackStatus:'partial',feedbackSummary:{submittedCount:1},feedbackSubmissions:{a:{submitted:true,meetingResult:'met'}}})};
+  const result=resolve({application,bestMatch});
+  assert.equal(result.phase,'result_waiting');
+  assert.equal(result.target,'result');
+  assert.match(result.title,/상대방의 선택/);
+});
+test('pending result overrides generic paused state too', () => {
+  const application=app({currentProposal:{},lastCompletedMatchId:'m',matchingStatus:'paused',nextRoundStatus:'user_paused'});
+  const bestMatch={match:match('completed',{feedbackStatus:'partial',feedbackSubmissions:{a:{submitted:true,meetingResult:'met'}}})};
+  assert.equal(resolve({application,bestMatch}).phase,'result_waiting');
+});
+test('after both responded, show result instead of waiting',()=>{
+  const application=app({currentProposal:{},lastCompletedMatchId:'m',matchingStatus:'not_started',nextRoundStatus:'ready'});
+  const bestMatch={match:match('completed',{feedbackStatus:'completed',feedbackSummary:{submittedCount:2},feedbackSubmissions:{a:{submitted:true},b:{submitted:true}}})};
+  assert.equal(resolve({application,bestMatch}).phase,'result');
+});
+test('new match takes priority over old pending result',()=>{
+  const application=app({lastCompletedMatchId:'old',currentProposal:{matchId:'m'},nextRoundStatus:'ready',lastFeedback:{matchId:'old',status:'completed'}});
+  const bestMatch=best('proposed');
+  assert.equal(resolve({application,bestMatch}).phase,'candidate');
+});
+
+test('pending result remains visible if completed currentProposal was not yet cleared', () => {
+  const application = app({
+    currentProposal: {matchId:'m'},lastCompletedMatchId:'m',matchingStatus:'completed',
+  });
+  const bestMatch={...best('completed',{feedbackStatus:'partial',feedbackSubmissions:{a:{submitted:true,meetingResult:'met'}}})};
+  assert.equal(resolve({application,bestMatch}).phase,'result_waiting');
+});
+test('both submissions show result if completed currentProposal was not yet cleared', () => {
+  const application = app({currentProposal:{matchId:'m'},lastCompletedMatchId:'m',matchingStatus:'completed'});
+  const bestMatch={...best('completed',{feedbackStatus:'completed',feedbackSummary:{submittedCount:2}})};
+  assert.equal(resolve({application,bestMatch}).phase,'result');
+});

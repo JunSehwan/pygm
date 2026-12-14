@@ -1,3 +1,4 @@
+import {SafetyLegalNotice,CLOSED_REPORT_DAYS} from "components/About/SafetyLegalPolicy";
 import LegalPage, { LegalSection } from "components/About/LegalPage";
 import { LEGAL_META } from "components/About/LegalMeta";
 
@@ -5,8 +6,9 @@ export default function PrivacyPolicyPage() {
   return (
     <LegalPage
       title="개인정보처리방침"
-      description="차밍수프 개인정보처리방침 안내"
+      description="투윅스 개인정보처리방침 안내"
     >
+      <SafetyLegalNotice/>
       <LegalSection title="1. 수집하는 개인정보 항목">
         <p>
           회사는 회원가입, 본인확인, 프로필 작성, 매칭 운영을 위해 이름,
@@ -26,6 +28,8 @@ export default function PrivacyPolicyPage() {
           위해 필요한 범위에서 처리하며 일반 프로필이나 공개 화면에는
           노출하지 않습니다.
         </p>
+        <p className="mt-3">정확한 재직 회사명과 학교명, 직업군·회사 유형·학력 수준, 프로필 사진 및 직업·학력 확인자료를 처리합니다. 종교·종교 선호는 별도 선택 동의가 있는 경우에만 처리하며 동의하지 않아도 가입할 수 있습니다.</p>
+        <p className="mt-3">가입 중 임시작성본, 신고자·신고 대상·관련 매칭, 신고 사유·상세 내용·선택 증빙, 운영자 검토·조치 및 접근 기록도 해당 기능을 이용한 범위에서 처리합니다. 사진·증빙 파일은 브라우저 임시저장에 포함하지 않습니다.</p>
       </LegalSection>
 
       <LegalSection title="2. 개인정보의 이용 목적">
@@ -34,6 +38,8 @@ export default function PrivacyPolicyPage() {
           유료 서비스 결제, 고객 문의 처리, 부정 이용 방지, 중복가입 확인,
           서비스 개선을 위해 이용됩니다.
         </p>
+        <p className="mt-3">회사명은 프로필 확인과 동일 회사 재직자 매칭 제외를 위해 운영자가 검토합니다. 학교명은 학력 확인에 활용합니다. 정확한 회사명·학교명과 인증자료는 수락 전후 모두 상대방에게 공개하지 않습니다. 공개 가능한 정보는 직업군·회사 유형·학력 수준 등으로 제한합니다.</p>
+        <p className="mt-3">신고·증빙은 회원 안전 확인, 사실관계 검토와 운영 조치에 이용합니다. 신고 내용은 상대방에게 자동 공개하지 않으며 접수만으로 제재를 확정하지 않습니다. 가입 임시작성본은 작성 중단 후 이어쓰기를 위해 이용합니다.</p>
       </LegalSection>
 
       <LegalSection title="3. 보유 및 이용기간">
@@ -42,6 +48,8 @@ export default function PrivacyPolicyPage() {
           파기합니다. 다만 관계 법령에 따라 보존이 필요한 정보는 해당
           법령에서 정한 기간 동안 보관할 수 있습니다.
         </p>
+        <p className="mt-3">가입 임시작성본은 마지막 저장 후 최대 7일이며, 가입 완료·작성본 삭제 요청 또는 기간 만료 시 정리합니다. 만료된 작성본은 복원하지 않으며 정기 삭제 작업으로 파기합니다. 업로드가 중단된 미가입 사진·증빙은 7일 경과 후 정기적으로 정리합니다.</p>
+        <p className="mt-3">신고 내용·증빙·연결된 조치 이력은 {CLOSED_REPORT_DAYS ? `처리 완료(조치 완료·종결) 후 ${CLOSED_REPORT_DAYS}일` : '보관기간 확정 전인 개정안으로, 시행 전 별도 고지할 기간'}까지 보관하는 기준입니다. 미종결·추가 검토·진행 중인 분쟁 또는 법령상 보존이 필요한 자료는 해당 목적이 해소된 뒤 지체 없이 파기합니다. 회원 탈퇴 시에도 필요한 안전·분쟁 자료는 일반 프로필과 분리해 제한적으로 처리합니다.</p>
       </LegalSection>
 
       <LegalSection title="4. 제3자 제공 및 개인정보 처리위탁">
@@ -51,6 +59,8 @@ export default function PrivacyPolicyPage() {
           데이터 보관 등의 업무를 외부 업체에 위탁할 수 있습니다.
         </p>
 
+        <p className="mt-3">매칭 상대에게는 제한된 프로필을 제공하며, 연락처는 실제 만남 후 양측이 공개에 동의한 경우에만 제공합니다. 신고와 증빙은 이 공개 범위에 포함하지 않습니다.</p>
+        <p className="mt-3">Google Firebase를 통한 인증·데이터 보관·서버 처리와 네이버클라우드를 통한 문자 발송을 이용합니다. 계약 주체, 실제 보관 국가·리전, 국외 이전 해당 여부와 고지 항목은 실제 위탁계약 및 운영 설정에 맞춰 확인하여 안내합니다.</p>
         <div className="mt-3">
           <p>
             <strong>본인인증 연동 수탁업체:</strong> 주식회사 코리아포트원,
@@ -73,14 +83,14 @@ export default function PrivacyPolicyPage() {
         <p>
           회원은 언제든지 본인의 개인정보 열람, 정정, 삭제, 처리 정지를
           요청할 수 있습니다. 요청은 고객센터 이메일 또는 서비스 내 문의
-          기능을 통해 접수할 수 있습니다.
+          기능을 통해 접수할 수 있습니다. 회사명 별칭·정규화 결과, 학교명, 가입 임시작성본과 신고 자료에 대한 요청도 같은 경로로 접수하며 타인의 권리와 법령상 보존 의무를 함께 확인합니다.
         </p>
       </LegalSection>
 
       <LegalSection title="6. 개인정보의 안전성 확보조치">
         <p>
           회사는 개인정보 접근 권한 최소화, 중요 정보 보호, 접속기록 관리 등
-          개인정보 보호를 위한 기술적·관리적 조치를 적용합니다.
+          개인정보 보호를 위한 기술적·관리적 조치를 적용합니다. 회사 확인·매칭 생성·신고 처리는 서버에서 권한을 확인합니다. 신고 자료는 권한 있는 관리자만 접근하며 조회·증빙 열람·조치 변경 이력을 기록합니다. 신고 증빙은 일반 회원이 접근할 수 있는 다운로드 주소로 제공하지 않습니다.
         </p>
       </LegalSection>
 
@@ -92,7 +102,7 @@ export default function PrivacyPolicyPage() {
       </LegalSection>
 
       <LegalSection title="8. 시행일">
-        <p>본 개인정보처리방침의 시행일은 {LEGAL_META.effectiveDate}입니다.</p>
+        <p>기존 개인정보처리방침 시행일은 {LEGAL_META.effectiveDate}이며, 개정 시행일은 상단 안내 및 서비스 공지에 따릅니다. 기존 회원에게 새로운 처리 목적을 적용하는 경우 적용 근거를 검토하고 필요한 사전 안내·동의 절차를 진행합니다.</p>
       </LegalSection>
     </LegalPage>
   );

@@ -1,24 +1,4 @@
 import TwoWeeksLanding from "components/TwoWeeksLanding";
 import SEOHead from "components/Common/SEOHead";
-
 const TWO_WEEKS_URL = "https://charmingsoup.com/2weeks";
-const TWO_WEEKS_OG_IMAGE =
-  "https://charmingsoup.com/image/twoweeks/landing_image_2weeks.png";
-
-export default function TwoWeeksPage() {
-  return (
-    <>
-      <SEOHead
-        title="투윅스 | 2주에 한 번, 카페에서 만나는 한 사람"
-        description="한 번 등록해두면 약 2주마다 조건을 검토한 한 사람을 제안합니다. 서로 원할 때 일정과 카페를 정해 약 60분 동안 편하게 만나는 1:1 소개팅 서비스입니다."
-        keywords="투윅스, 2WEEKS, 1대1 소개팅, 카페 소개팅, 서울 소개팅, 오프라인 소개팅, 직장인 소개팅, 60분 소개팅"
-        canonical={TWO_WEEKS_URL}
-        image={TWO_WEEKS_OG_IMAGE}
-        imageAlt="투윅스 2주에 한 번 카페에서 만나는 1대1 소개팅"
-        siteName="투윅스"
-        appendSiteName={false}
-      />
-      <TwoWeeksLanding />
-    </>
-  );
-}
+export default function TwoWeeksPage(){return <><SEOHead title="투윅스 | 우리동네 사는 내 스타일, 이제 진짜 만나봐요" description="우리동네 사는 내 스타일, 이제 진짜 만나봐요. 서울 남부 생활권의 1:1 커피 소개팅. 한 사람의 소개부터 날짜와 카페 약속까지 투윅스가 함께합니다." keywords="투윅스, 2WEEKS, 1대1 소개팅, 카페 소개팅, 서울 남부 소개팅, 60분 소개팅" canonical={TWO_WEEKS_URL} image="https://charmingsoup.com/image/twoweeks/landing_image_2weeks.png" imageAlt="투윅스, 주머니 속 소개팅 매니저" siteName="투윅스" appendSiteName={false}/><TwoWeeksLanding/></>}

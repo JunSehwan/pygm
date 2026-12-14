@@ -3,12 +3,9 @@ import {
   formatWon,
   getDepositBalance,
   getDepositHistory,
-  getDepositRequiredBalance,
 } from "../TwoWeeksShared/depositPolicy";
 import {
   getBasic,
-  isFullyApprovedApplication,
-  isIdentityVerifiedApplication,
 } from "./utils";
 
 function formatDate(value) {
@@ -38,31 +35,31 @@ function formatPhone(value = "") {
 
 function historyLabel(type = "") {
   if (type === "initial_deposit") return "최초 예치";
-  if (type === "deposit_waiver") return "예치금 면제";
+  if (type === "deposit_waiver") return "만남 보증금 면제";
   if (type === "top_up") return "추가 예치";
   if (type === "deduction") return "차감";
   if (type === "refund_request") return "반환 요청";
   if (type === "refund") return "반환 완료";
   if (type === "required_balance_adjustment") return "기준 변경";
-  return type || "예치금 변동";
+  return type || "만남 보증금 변동";
 }
 
 export default function DepositManagementTab({
   applications = [],
+  matches = [],
   onSendInitialDepositReminder,
   onCompleteDepositRefund,
   busyId = "",
 }) {
-  const unpaidApplications = applications
-    .filter((application) => {
-      const deposit = application?.deposit || {};
-      const status = String(deposit.status || "");
-      if (!isFullyApprovedApplication(application) || !isIdentityVerifiedApplication(application)) return false;
-      if (["cancelled", "withdrawn", "rejected"].includes(String(application?.status || ""))) return false;
-      if (["confirmed", "topup_required", "refund_requested", "refunded", "withdrawn_no_balance"].includes(status)) return false;
-      return getDepositBalance(deposit) < getDepositRequiredBalance(deposit);
-    })
-    .sort((a, b) => String(a?.approvedAtClient || "").localeCompare(String(b?.approvedAtClient || "")));
+  const matchesById = new Map(matches.map((match) => [match.id, match]));
+  const unpaidApplications = applications.flatMap((application) => {
+    const match = matchesById.get(application.currentProposal?.matchId);
+    const entry = match?.paymentGate?.members?.[application.id];
+    if (application.status !== "approved" || application.reviewStatus !== "approved" ||
+        match?.scheduleStatus !== "deposit_pending" || match.paymentGate?.phase !== "before_schedule" ||
+        !["pending", "reported"].includes(entry?.status) || !(Number(entry.amountDue) > 0)) return [];
+    return [{ application, entry }];
+  }).sort((a, b) => String(a.application.approvedAtClient || "").localeCompare(String(b.application.approvedAtClient || "")));
 
   const pendingRefunds = applications
     .filter((item) => item?.deposit?.refundRequest?.status === "requested" || item?.deposit?.status === "refund_requested")
@@ -83,16 +80,15 @@ export default function DepositManagementTab({
   return (
     <div className="grid gap-4">
       <Section
-        title="프로필 승인 · 예치금 미입금"
-        desc="본인인증과 프로필 승인은 끝났지만 회원별 기준 예치금이 충족되지 않은 회원입니다. 재안내 성공 횟수만 집계됩니다."
+        title="상호 수락 후 · 입금 확인 대기"
+        desc="일정 조율 전에 확인이 필요한 이용료와 보증금을 표시합니다. 실제 입금 승인은 일정관리에서 처리하세요."
       >
         {unpaidApplications.length ? (
           <div className="grid gap-3">
-            {unpaidApplications.map((application) => {
+            {unpaidApplications.map(({ application, entry }) => {
               const basic = getBasic(application);
               const deposit = application.deposit || {};
-              const balance = getDepositBalance(deposit);
-              const requiredBalance = getDepositRequiredBalance(deposit);
+
               const busy = busyId === application.id;
 
               return (
@@ -100,10 +96,10 @@ export default function DepositManagementTab({
                   <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
                     <div className="min-w-0">
                       <div className="text-base font-black text-zinc-950">
-                        {basic.name || basic.nickname || "-"} · 미입금 {formatWon(Math.max(0, requiredBalance - balance))}
+                        {basic.name || basic.nickname || "-"} · 미입금 {formatWon(entry.amountDue)}
                       </div>
                       <div className="mt-1 text-xs font-bold text-zinc-500">
-                        {formatPhone(basic.phone || basic.phoneNormalized)} · 현재 {formatWon(balance)} / 기준 {formatWon(requiredBalance)}
+                        {formatPhone(basic.phone || basic.phoneNormalized)} · 이용료 {formatWon(entry.feeDue || 0)} / 보증금 부족분 {formatWon(entry.depositDue || 0)}
                       </div>
                       <div className="mt-1 text-xs font-bold text-zinc-400">
                         재안내 발송 {Number(deposit.initialReminderSentCount || 0)}회
@@ -118,7 +114,7 @@ export default function DepositManagementTab({
                       disabled={busy}
                       onClick={() => onSendInitialDepositReminder?.(application)}
                     >
-                      {busy ? "발송 중..." : deposit.requestStage === "later" ? "입금 요청하기" : "예치금 재안내"}
+                      {busy ? "발송 중..." : "입금 재안내"}
                     </ActionButton>
                   </div>
                 </div>
@@ -127,14 +123,14 @@ export default function DepositManagementTab({
           </div>
         ) : (
           <div className="border border-zinc-200 bg-white px-4 py-8 text-center text-sm font-bold text-zinc-400">
-            프로필 승인 후 예치금 입금을 기다리는 회원이 없습니다.
+            현재 입금 확인을 기다리는 회원이 없습니다.
           </div>
         )}
       </Section>
 
       <Section
-        title="예치금 반환 요청"
-        desc="실제 계좌 송금을 완료한 뒤 ‘반환완료 처리’를 눌러주세요. 완료 처리 시 고객 예치금 잔액이 0원이 되고 완료 문자가 발송됩니다."
+        title="만남 보증금 반환 요청"
+        desc="실제 계좌 송금을 완료한 뒤 ‘반환완료 처리’를 눌러주세요. 완료 처리 시 고객 만남 보증금 잔액이 0원이 되고 완료 문자가 발송됩니다."
       >
         {pendingRefunds.length ? (
           <div className="grid gap-3">
@@ -175,12 +171,12 @@ export default function DepositManagementTab({
           </div>
         ) : (
           <div className="border border-zinc-200 bg-white px-4 py-8 text-center text-sm font-bold text-zinc-400">
-            처리 대기 중인 예치금 반환 요청이 없습니다.
+            처리 대기 중인 만남 보증금 반환 요청이 없습니다.
           </div>
         )}
       </Section>
 
-      <Section title="최근 예치금 변동" desc="최초 예치, 추가 예치, 차감, 반환 요청과 반환 완료 내역을 최근 순서로 확인합니다.">
+      <Section title="최근 만남 보증금 변동" desc="최초 예치, 추가 예치, 차감, 반환 요청과 반환 완료 내역을 최근 순서로 확인합니다.">
         {recentHistory.length ? (
           <div className="overflow-x-auto border border-zinc-200 bg-white">
             <table className="min-w-[760px] w-full border-collapse text-left text-xs">
@@ -210,7 +206,7 @@ export default function DepositManagementTab({
           </div>
         ) : (
           <div className="border border-zinc-200 bg-white px-4 py-8 text-center text-sm font-bold text-zinc-400">
-            아직 예치금 변동 내역이 없습니다.
+            아직 만남 보증금 변동 내역이 없습니다.
           </div>
         )}
       </Section>

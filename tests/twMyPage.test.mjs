@@ -11,6 +11,6 @@ test("withdrawn member cannot resume", () => assert.equal(getMyMatchingControl(m
 test("profile review pending prevents toggles", () => assert.equal(getMyMatchingControl(member({reviewStatus:"reviewing"})).action,""));
 test("contact connected can resume only without live match", () => assert.equal(getMyMatchingControl(member({matchingStatus:"paused",nextRoundStatus:"contact_connected"})).action,"resume"));
 
-test("completed previous meeting, next round ready shows enabled", () => assert.deepEqual([getMyMatchingControl(member({matchingStatus:"completed"})).active,getMyMatchingControl(member({matchingStatus:"completed"})).action],[true,"pause"]));
-test("stale current proposal blocks UI consistent with server", () => {const state=getMyMatchingControl(member({matchingStatus:"completed",currentProposal:{matchId:"stale"}}));assert.equal(state.action,"");assert.match(state.reason,/운영자/);});
+test("completed previous meeting offers server-verified reentry", () => assert.deepEqual([getMyMatchingControl(member({matchingStatus:"completed"})).active,getMyMatchingControl(member({matchingStatus:"completed"})).action],[false,"resume"]));
+test("legacy completed pointer requires verified resume", () => {const state=getMyMatchingControl(member({matchingStatus:"completed",currentProposal:{matchId:"stale"}}));assert.equal(state.action,"resume");assert.equal(state.active,false);assert.equal(state.needsReentry,true);});
 test("missing application loading is safe",()=>assert.equal(getMyMatchingControl(null).action,""));

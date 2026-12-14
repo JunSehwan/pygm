@@ -1,3 +1,4 @@
+const {redactText} = require("./twoWeeksPublicProfilePolicy");
 const admin = require("firebase-admin");
 const crypto = require("crypto");
 const axios = require("axios");
@@ -251,7 +252,7 @@ exports.ensureTwoWeeksReviewAccess = onCall(
 
     }
 
-    await assertApplicationOwner(request, applicationId, { allowAdmin: false });
+    await assertApplicationOwner(request, applicationId, { allowAdmin: false, allowQaAdmin: true });
 
     const { match } = await loadParticipantContext({ matchId, applicationId });
     if (usesFeedbackToken) {
@@ -296,7 +297,7 @@ exports.resolveTwoWeeksMarketingAccess = onCall(
     if (!accessSnap.exists) throw new HttpsError("not-found", "만료되었거나 올바르지 않은 링크입니다.");
     const access = accessSnap.data() || {};
     if (access.type !== expectedType) throw new HttpsError("permission-denied", "링크 종류가 올바르지 않습니다.");
-    await assertApplicationOwner(request, access.applicationId, { allowAdmin: false });
+    await assertApplicationOwner(request, access.applicationId, { allowAdmin: false, allowQaAdmin: true });
     const { application, privateApplication } = await loadParticipantContext({
       matchId: access.matchId,
       applicationId: access.applicationId,
@@ -331,7 +332,7 @@ exports.submitTwoWeeksReview = onCall(
     const accessSnap = await db.collection("twoweeksMarketingAccess").doc(hashToken(token)).get();
     if (!accessSnap.exists || accessSnap.data()?.type !== "review") throw new HttpsError("not-found", "만료되었거나 올바르지 않은 후기 링크입니다.");
     const access = accessSnap.data() || {};
-    await assertApplicationOwner(request, access.applicationId, { allowAdmin: false });
+    await assertApplicationOwner(request, access.applicationId, { allowAdmin: false, allowQaAdmin: true });
     const { match, application, privateApplication } = await loadParticipantContext({ matchId: access.matchId, applicationId: access.applicationId });
     if (match.feedbacks?.[access.applicationId]?.meetingResult !== "met") throw new HttpsError("failed-precondition", "실제 만남 완료 후 후기를 작성할 수 있습니다.");
     const reviewId = safeString(access.reviewId, 500) || `${access.matchId}_${access.applicationId}`;
@@ -380,7 +381,7 @@ exports.submitTwoWeeksSuccessStory = onCall(
     const accessSnap = await db.collection("twoweeksMarketingAccess").doc(hashToken(token)).get();
     if (!accessSnap.exists || accessSnap.data()?.type !== "success_story") throw new HttpsError("not-found", "만료되었거나 올바르지 않은 링크입니다.");
     const access = accessSnap.data() || {};
-    await assertApplicationOwner(request, access.applicationId, { allowAdmin: false });
+    await assertApplicationOwner(request, access.applicationId, { allowAdmin: false, allowQaAdmin: true });
     const { match, application, privateApplication } = await loadParticipantContext({ matchId: access.matchId, applicationId: access.applicationId });
     if (match.contactOpenStatus !== "mutual_open" && !match.contactOpenedAtClient) {
       throw new HttpsError("failed-precondition", "연락처가 연결된 만남만 이후 이야기를 남길 수 있습니다.");
@@ -440,11 +441,16 @@ exports.moderateTwoWeeksMarketingContent = onCall(
       if (data.publishConsent !== true) throw new HttpsError("failed-precondition", "공개 활용에 동의하지 않은 후기입니다.");
       const publicDocId = safeString(data.publicDocId, 200) || crypto.randomUUID();
       const publicContent = requestedPublicContent || safeString(data.publicContent || data.content, type === "review" ? 700 : 1400);
+      const contextMatch = await admin.firestore().collection("twoweeksMatches").doc(data.matchId).get();
+      const ids = [data.applicationId,contextMatch.data()?.maleApplicationId,contextMatch.data()?.femaleApplicationId].filter(Boolean);
+      const sources = await Promise.all([...new Set(ids)].map(async id => (await admin.firestore().collection("twoweeksApplications").doc(id).get()).data() || {}));
+      if (redactText(publicContent,sources) !== publicContent) throw new HttpsError("invalid-argument","공개 후기에서 회사·학교명과 연락처를 삭제해주세요.");
       if (publicContent.length < 10) throw new HttpsError("invalid-argument", "공개용 문구를 확인해주세요.");
       const publicData = type === "review"
         ? {
             type: "review",
             verified: true,
+            privacyPolicyVersion: "private_org_v1",
             displayLabel: safeString(data.displayLabel, 80),
             rating: Number(data.rating || 0),
             tags: Array.isArray(data.tags) ? data.tags.slice(0, 8) : [],
@@ -454,6 +460,7 @@ exports.moderateTwoWeeksMarketingContent = onCall(
         : {
             type: "success_story",
             verified: true,
+            privacyPolicyVersion: "private_org_v1",
             displayLabel: safeString(data.displayLabel, 80),
             relationshipStatus: safeString(data.relationshipStatus, 40),
             content: safeString(publicContent, 1400),

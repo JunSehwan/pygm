@@ -1,209 +1,143 @@
-import { useEffect, useMemo, useState } from "react";
-import { FiBriefcase, FiMapPin, FiShield } from "react-icons/fi";
-import MobileFrame from "./MobileFrame";
-
-const STATUS_TONES = {
-  신청완료: "bg-blue-50 text-blue-700 ring-blue-100",
-  승인완료: "bg-emerald-50 text-emerald-700 ring-emerald-100",
-  매칭대기: "bg-amber-50 text-amber-700 ring-amber-100",
-  매칭진행: "bg-rose-50 text-rose-700 ring-rose-100",
-  만남확정: "bg-violet-50 text-violet-700 ring-violet-100",
-};
+import { useEffect, useState } from "react";
+import { FiBriefcase, FiHeart, FiPause, FiPlay } from "react-icons/fi";
 
 function isValidItem(item) {
-  const requiredValues = [item?.ageGroup, item?.gender, item?.area, item?.status];
-  const hasRequiredValues = requiredValues.every(
-    (value) => typeof value === "string" && value.trim().length > 0
-  );
-  const hasSafeJobValue =
-    item?.job == null ||
-    (typeof item.job === "string" && item.job.trim().length > 0);
-
-  return hasRequiredValues && hasSafeJobValue;
+  return [item?.ageGroup, item?.gender, item?.job, item?.area, item?.status].every(
+    (value) => typeof value === "string" && value.trim().length > 0 && value.length <= 40
+  ) && ["승인완료", "매칭대기", "매칭진행", "만남확정"].includes(item.status);
 }
 
-function ActivityCard({ item }) {
+function MemberCard({ item }) {
+  const values = Array.isArray(item.values)
+    ? item.values.filter((value) => typeof value === "string" && value.trim() && value.length <= 40).slice(0, 2)
+    : [];
   return (
-    <li className="w-[250px] shrink-0 rounded-[20px] border border-slate-200 bg-white px-4 py-3.5 shadow-[0_10px_28px_rgba(15,23,42,0.05)] md:w-[282px] md:px-5">
-      <div className="flex items-center justify-between gap-3">
-        <div className="truncate text-[15px] font-black tracking-[-0.025em] text-slate-950 md:text-base">
-          {item.ageGroup} {item.gender}
+    <li className="tw-member-card">
+      <div className="flex items-center gap-3.5">
+        <span className={item.gender === "여성" ? "tw-member-avatar is-woman" : "tw-member-avatar"} aria-hidden="true">
+          <img
+            src={item.gender === "여성" ? "/images/twoweeks/members/member-woman-clay.webp" : "/images/twoweeks/members/member-man-clay.webp"}
+            alt="" width="88" height="88" loading="lazy" decoding="async"
+          />
+        </span>
+        <div>
+          <h3 className="text-[20px] font-extrabold tracking-[-.04em] text-[#193853]">{item.ageGroup}</h3>
+          <p className="mt-1 text-[12px] font-semibold text-[#8593a5]">{item.gender} · {item.area}</p>
         </div>
-        <span
-          className={`shrink-0 rounded-full px-2.5 py-1 text-[10px] font-black ring-1 ring-inset ${
-            STATUS_TONES[item.status] || STATUS_TONES.신청완료
-          }`}
-        >
-          {item.status}
-        </span>
       </div>
-      <div className="mt-2.5 flex min-w-0 items-center gap-3 text-[12px] font-bold text-slate-600 md:text-[13px]">
-        {item.job ? (
-          <span className="flex min-w-0 items-center gap-1.5">
-            <FiBriefcase className="shrink-0 text-[#d85b48]" aria-hidden="true" />
-            <span className="truncate">{item.job}</span>
-          </span>
-        ) : null}
-        <span className="h-3 w-px shrink-0 bg-slate-200" aria-hidden="true" />
-        <span className="flex min-w-0 items-center gap-1.5">
-          <FiMapPin className="shrink-0 text-[#d85b48]" aria-hidden="true" />
-          <span className="truncate">{item.area}</span>
-        </span>
+      <div className="mt-5 flex items-center gap-2 text-[15px] font-bold text-[#355775]">
+        <FiBriefcase className="shrink-0 text-[#7c98b6]" aria-hidden="true" />
+        {item.job.includes("회사원") || item.job === "공기업·공공기관 재직" ? "회사원" : item.job}
       </div>
+      {values.length ? (
+        <div className="tw-member-values">
+          {values.map((value) => <p key={value}>{value}</p>)}
+        </div>
+      ) : null}
+      <p className="tw-member-feature">
+        <FiHeart className="mt-1 shrink-0 text-[#c887a8]" aria-hidden="true" />
+        {typeof item.feature === "string" && item.feature.trim() && item.feature.length <= 40
+          ? item.feature : item.area + "에서 만날 수 있어요"}
+      </p>
     </li>
   );
 }
 
-function TickerGroup({ items, hidden = false }) {
+function MemberGroup({ items, hidden = false }) {
   return (
-    <ul
-      className="twoweeks-ticker-group flex shrink-0 gap-3 pr-3"
-      aria-hidden={hidden ? "true" : undefined}
-    >
-      {items.map((item, index) => (
-        <ActivityCard
-          key={`${item.ageGroup}-${item.gender}-${item.job}-${item.area}-${item.status}-${index}`}
-          item={item}
-        />
-      ))}
+    <ul className="tw-member-group" aria-hidden={hidden || undefined}>
+      {items.map((item, index) => <MemberCard key={index} item={item} />)}
     </ul>
   );
 }
 
 export default function ActivityTicker() {
   const [items, setItems] = useState([]);
+  const [paused, setPaused] = useState(false);
 
   useEffect(() => {
     const projectId = process.env.NEXT_PUBLIC_FIREBASE_PROJECTID;
-    const endpoint =
-      process.env.NEXT_PUBLIC_TWOWEEKS_ACTIVITY_FEED_URL ||
-      (projectId
-        ? `https://asia-northeast3-${projectId}.cloudfunctions.net/getTwoWeeksActivityFeed`
-        : "");
+    const endpoint = process.env.NEXT_PUBLIC_TWOWEEKS_ACTIVITY_FEED_URL ||
+      (projectId ? "https://asia-northeast3-" + projectId + ".cloudfunctions.net/getTwoWeeksActivityFeed" : "");
+    if (!endpoint) {
+      return undefined;
+    }
 
-    if (!endpoint) return undefined;
-
-    let controller = null;
     let alive = true;
-
+    let controller;
     const load = () => {
       controller?.abort();
-      controller = new AbortController();
-
+      const requestController = new AbortController();
+      controller = requestController;
       fetch(endpoint, {
-        method: "GET",
         headers: { Accept: "application/json" },
-        signal: controller.signal,
+        signal: requestController.signal,
       })
         .then((response) => {
-          if (!response.ok) throw new Error(`Activity feed ${response.status}`);
+          if (!response.ok) throw new Error("Member feed unavailable");
           return response.json();
         })
         .then((data) => {
-          if (!alive) return;
-          const safeItems = Array.isArray(data?.items)
-            ? data.items.filter(isValidItem).slice(0, 14)
-            : [];
-          setItems(safeItems);
+          if (!alive || requestController.signal.aborted) return;
+          setItems(Array.isArray(data?.items) ? data.items.filter(isValidItem).slice(0, 14) : []);
         })
         .catch((error) => {
-          if (error?.name !== "AbortError") {
-            console.warn("[TwoWeeksLanding] activity feed unavailable");
-          }
+          if (!alive || error?.name === "AbortError") return;
+          setItems([]);
         });
     };
-
-    const handleVisibility = () => {
+    const onVisibility = () => {
       if (document.visibilityState === "visible") load();
     };
-
     load();
-    const refreshTimer = window.setInterval(load, 5 * 60 * 1000);
-    document.addEventListener("visibilitychange", handleVisibility);
-
+    const interval = window.setInterval(load, 5 * 60 * 1000);
+    document.addEventListener("visibilitychange", onVisibility);
     return () => {
       alive = false;
       controller?.abort();
-      window.clearInterval(refreshTimer);
-      document.removeEventListener("visibilitychange", handleVisibility);
+      window.clearInterval(interval);
+      document.removeEventListener("visibilitychange", onVisibility);
     };
   }, []);
 
-  const loopItems = useMemo(() => {
-    if (!items.length) return [];
-    const repeatCount = Math.max(1, Math.ceil(7 / items.length));
-    return Array.from({ length: repeatCount }, () => items).flat();
-  }, [items]);
-
-  if (!loopItems.length) return null;
-
-  const duration = Math.max(34, loopItems.length * 5.5);
+  if (!items.length) return null;
+  const moving = items.length > 3;
 
   return (
-    <section
-      className="overflow-hidden border-b border-slate-100 bg-[#f7f8fa] py-6 md:py-8"
-      aria-label="최근 실제 회원 활동"
-    >
-      <MobileFrame>
-        <div className="flex flex-wrap items-center justify-between gap-x-5 gap-y-2">
-          <div className="flex items-center gap-2.5">
-            <span className="relative flex h-2.5 w-2.5">
-              <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[#d85b48] opacity-30 motion-reduce:animate-none" />
-              <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-[#d85b48]" />
-            </span>
-            <h2 className="text-[14px] font-black tracking-[-0.02em] text-slate-950 md:text-base">
-              최근 익명 참여 현황
-            </h2>
+    <section id="members" className="tw-screen-section tw-members-section" aria-labelledby="tw-members-title">
+      <div className="mx-auto w-full max-w-6xl px-5 md:px-8">
+        <div className="flex items-end justify-between gap-4">
+          <div>
+            <h2 id="tw-members-title" className="tw-heading">지금, 이런 분들이 함께해요.</h2>
+            <p className="tw-members-lead mt-4 break-keep text-[16px] leading-7">재직이 증명된 능력 있는 남성,<br className="sm:hidden"/> 아름다운 여성분들이 함께해요!</p>
           </div>
-          <p className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-500 md:text-xs">
-            <FiShield aria-hidden="true" /> 나이대·직업군·활동지역만 익명으로 표시합니다
-          </p>
+          {moving ? (
+            <button
+              type="button"
+              className="tw-member-motion"
+              aria-label={paused ? "회원 카드 흐름 재생" : "회원 카드 흐름 일시정지"}
+              aria-pressed={paused}
+              onClick={() => setPaused((value) => !value)}
+            >
+              {paused ? <FiPlay aria-hidden="true" /> : <FiPause aria-hidden="true" />}
+            </button>
+          ) : null}
         </div>
-      </MobileFrame>
-
-      <ul className="sr-only">
-        {items.map((item, index) => (
-          <li key={`${item.ageGroup}-${item.gender}-${item.job}-${item.area}-${item.status}-${index}`}>
-            {item.ageGroup} {item.gender}{item.job ? `, ${item.job}` : ""}, {item.area}, {item.status}
-          </li>
-        ))}
-      </ul>
-
-      <div className="relative mt-4">
-        <div
-          className="twoweeks-ticker-track flex w-max will-change-transform"
-          style={{ "--twoweeks-ticker-duration": `${duration}s` }}
-          aria-hidden="true"
-        >
-          <TickerGroup items={loopItems} />
-          <TickerGroup items={loopItems} hidden />
-        </div>
-        <div className="pointer-events-none absolute inset-y-0 left-0 z-10 w-10 bg-gradient-to-r from-[#f7f8fa] to-transparent md:w-24" />
-        <div className="pointer-events-none absolute inset-y-0 right-0 z-10 w-10 bg-gradient-to-l from-[#f7f8fa] to-transparent md:w-24" />
       </div>
 
-      <style jsx>{`
-        .twoweeks-ticker-track {
-          animation: twoweeks-activity-marquee var(--twoweeks-ticker-duration)
-            linear infinite;
-        }
+        <div className={moving ? "tw-member-window is-moving" : "tw-member-window"}>
+          <div
+            className="tw-member-track"
+            style={{
+              "--tw-member-duration": Math.max(32, items.length * 7) + "s",
+              animationPlayState: paused ? "paused" : "running",
+            }}
+          >
+            <MemberGroup items={items} />
+            {moving ? <MemberGroup items={items} hidden /> : null}
+          </div>
+        </div>
 
-        @keyframes twoweeks-activity-marquee {
-          from {
-            transform: translate3d(0, 0, 0);
-          }
-          to {
-            transform: translate3d(-50%, 0, 0);
-          }
-        }
-
-        @media (prefers-reduced-motion: reduce) {
-          .twoweeks-ticker-track {
-            animation: none;
-            transform: none;
-          }
-        }
-      `}</style>
     </section>
   );
 }

@@ -72,7 +72,7 @@ function IdentityVerificationBox({
             <span className="rounded-full bg-orange-50 px-2 py-0.5 text-[10px] font-black text-orange-600">필수</span>
           </div>
           <p className="mt-1 break-keep text-xs leading-5 text-slate-500">
-            안전한 실제 만남과 예치금 운영을 위해 본인인증이 필요합니다. 인증 시 이름, 연락처, 성별, 출생연도가 자동 반영됩니다.
+            안전한 실제 만남과 만남 보증금 운영을 위해 본인인증이 필요합니다. 인증 시 이름, 연락처, 성별, 출생연도가 자동 반영됩니다.
           </p>
 
           {verified ? (
@@ -209,7 +209,7 @@ export default function Step1BasicForm({
             </div>
 
             <div className="grid gap-4 md:grid-cols-[170px_1fr] md:items-start">
-              <Label title="출생연도" sub="(남성)87년생~99년생, (여성)제한 없음" />
+              <Label title="출생연도" sub="남성 1987~1999년생 · 여성 성인 연령 상한 없음" />
               <TextInput
                 value={form.birthYear}
                 onChange={(value) => update("birthYear", value.replace(/[^0-9]/g, "").slice(0, 4))}
@@ -338,7 +338,7 @@ export default function Step1BasicForm({
                     />
                   </SignalField>
 
-                  <SignalField number="3" title="종교" wide>
+                  <SignalField number="3" title="종교" optional wide>
                     <div className="grid gap-3 md:grid-cols-2">
                       <div>
                         <MiniFieldLabel>현재 종교</MiniFieldLabel>

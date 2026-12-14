@@ -20,7 +20,7 @@ export default function IdentityUpgradeGate({ application, loading, error, notic
           한 번만 본인인증하면<br />계속 이용할 수 있어요.
         </h1>
         <p className="mt-5 max-w-xl break-keep text-base leading-8 text-zinc-300 md:text-lg">
-          투윅스의 보안 기준이 강화되어 기존 가입 회원도 최초 1회 본인인증이 필요합니다. 인증이 끝나면 기존 신청·매칭·예치금 정보는 그대로 유지됩니다.
+          투윅스의 보안 기준이 강화되어 기존 가입 회원도 최초 1회 본인인증이 필요합니다. 인증이 끝나면 기존 신청·매칭·만남 보증금 정보는 그대로 유지됩니다.
         </p>
       </div>
 

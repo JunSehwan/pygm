@@ -1,5 +1,6 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { FiImage, FiChevronLeft, FiChevronRight } from "react-icons/fi";
+import ProfilePhotoLightbox from "../TwoWeeksShared/ProfilePhotoLightbox";
 
 export default function PhotoGallery({
   photos = [],
@@ -16,8 +17,11 @@ export default function PhotoGallery({
     }));
   }, [photos]);
   const [selectedIndex, setSelectedIndex] = useState(0);
+  const [zoomOpen, setZoomOpen] = useState(false);
 
-  const current = safePhotos[selectedIndex] || null;
+  const photoKey = safePhotos.map((photo) => photo.displayUrl || photo.url).join("|");
+  useEffect(() => { setSelectedIndex(0); setZoomOpen(false); }, [photoKey]);
+  const current = safePhotos[selectedIndex] || safePhotos[0] || null;
 
   const move = (direction) => {
     if (!safePhotos.length) return;
@@ -29,21 +33,32 @@ export default function PhotoGallery({
     });
   };
 
-  const mainImageClass = "h-full w-full object-cover";
+  const mainImageClass = "absolute inset-0 h-full w-full cursor-zoom-in object-contain";
   const thumbImageClass = "h-full w-full object-cover";
 
   return (
     <div>
       <div className="relative overflow-hidden rounded-[30px] border border-zinc-200 bg-zinc-100">
-        <div className="relative aspect-[4/5] w-full overflow-hidden">
+        <div className="relative aspect-[4/5] w-full overflow-hidden bg-[#18283d]">
           {current?.url ? (
             <>
+              <img src={current.displayUrl || current.url} alt="" aria-hidden="true" className="pointer-events-none absolute inset-0 h-full w-full scale-110 object-cover opacity-30 blur-xl" />
               <img
                 src={current.displayUrl || current.url}
                 alt="프로필 사진"
+                role="button"
+                tabIndex={0}
+                aria-label="프로필 사진 전체보기"
+                onClick={() => setZoomOpen(true)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" || event.key === " ") {
+                    event.preventDefault();
+                    setZoomOpen(true);
+                  }
+                }}
                 className={mainImageClass}
               />
-              <div className="absolute inset-0 bg-black/0" />
+              <button type="button" onClick={() => setZoomOpen(true)} aria-label="사진 전체보기" className="absolute bottom-3 right-3 z-10 rounded-full bg-black/60 px-3 py-1.5 text-[11px] font-bold text-white">전체보기 ↗</button>
             </>
           ) : (
             <div className="flex h-full w-full flex-col items-center justify-center text-zinc-400">
@@ -112,6 +127,7 @@ export default function PhotoGallery({
           ))}
         </div>
       ) : null}
+      {zoomOpen ? <ProfilePhotoLightbox photos={safePhotos} index={selectedIndex} onChange={setSelectedIndex} onClose={() => setZoomOpen(false)} /> : null}
     </div>
   );
 }

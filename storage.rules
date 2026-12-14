@@ -57,12 +57,17 @@ service firebase.storage {
       allow read, write: if false;
     }
 
+    // Evidence has no public download token; only audited server endpoints access it.
+    match /twoweeksSafetyEvidence/{allPaths=**} { allow read, write: if false; }
+
     // 기존 서비스 저장소는 종전 로그인 기반 규칙을 유지한다.
     match /{root}/{allPaths=**} {
       allow read, write: if signedIn() &&
         root != 'twoweeksApplications' &&
         root != 'twoweeksMatches' &&
-        root != 'twoweeksDatingNotes';
+        root != 'twoweeksDatingNotes' &&
+        root != 'twoweeksTrustEvidence' &&
+        root != 'twoweeksSafetyEvidence';
     }
   }
 }

@@ -1,7 +1,16 @@
+import experience from "../../functions/shared/twoWeeksExperience";
+import publicProfilePolicy from "../../functions/twoWeeksPublicProfilePolicy";
+import proposalDecision from "../../functions/twoWeeksProposalDecisionPolicy";
+import companyPolicy from "../../functions/twoWeeksCompanyPolicy";
 import { DEFAULT_ROUND_ID, STATUS_LABELS } from "./constants";
+import { getScheduleStageDueAtClient } from "../TwoWeeksShared/schedulePolicy";
+import { isTerminalProposalStatus } from "../TwoWeeksProposal/proposalLifecycle";
+import { isCurrentNoResponseAdminReview } from "./noResponseReviewModel.mjs";
 import { calculateMatchingCompatibility } from "../TwoWeeksShared/matchingCompatibility";
 import { isDepositParticipationEligible } from "../TwoWeeksShared/depositPolicy";
-import { isTwoWeeksTestPhone } from "../TwoWeeksShared/testAuth";
+import { isMatchingDepositEligible } from "../TwoWeeksShared/matchingDepositPolicy";
+import matchingIdentityPolicy from "../../functions/twoWeeksTestAuth";
+import { isMatchingRestricted } from "../TwoWeeksShared/sanctionPolicy";
 import {
   getTwoWeeksProfilePhotoCount,
   hasLegacyApprovedTwoWeeksProfilePhotoException,
@@ -12,13 +21,38 @@ export const getProfilePhotoCount = getTwoWeeksProfilePhotoCount;
 export const hasLegacyApprovedProfilePhotoException = hasLegacyApprovedTwoWeeksProfilePhotoException;
 export const hasMatchingEligibleProfilePhotos = hasMatchingEligibleTwoWeeksProfilePhotos;
 
+export function getScheduleReminderTargetIds(match = {}) {
+  const schedule = match.schedule || {};
+  const status = match.scheduleStatus || schedule.status || match.status;
+  const gate = match.paymentGate;
+  if (isTerminalProposalStatus(match.status) || isTerminalProposalStatus(status) ||
+      (gate?.phase === "before_schedule" && gate.status !== "cleared")) return [];
+
+  const ids = [match.maleApplicationId, match.femaleApplicationId];
+  if (!ids[0] || !ids[1] || ids[0] === ids[1]) return [];
+  const deadline = Date.parse(getScheduleStageDueAtClient(schedule, status));
+  if (Number.isFinite(deadline) && deadline <= Date.now()) return [];
+
+  if (["waiting_counterpart", "needs_final_choice"].includes(status)) {
+    const target = schedule.counterpartApplicationId ||
+      ids.find((id) => id !== schedule.firstSelectorApplicationId);
+    return ids.includes(target) ? [target] : [];
+  }
+  return ["ready", "needs_first_choice", "mutualAccepted"].includes(status) ? ids : [];
+}
+
 export function getHardMatchingBlockers(score = {}) {
+  if (!score || typeof score !== "object") return [];
   return normalizeArray(score.hardBlockers);
 }
 
 export function getAdvisoryMatchingConflicts(score = {}) {
-  return normalizeArray(score.compatibilityConflicts || score.blockers).filter((item) =>
-    !getHardMatchingBlockers(score).some((hard) => hard?.code === item?.code)
+  // A male candidate may have no eligible female in the selected round.
+  // The score is null in that case; never read conflict fields from null.
+  if (!score || typeof score !== "object") return [];
+  const hardCodes = new Set(getHardMatchingBlockers(score).map((item) => item?.code).filter(Boolean));
+  return normalizeArray(score.compatibilityConflicts || score.blockers).filter(
+    (item) => !hardCodes.has(item?.code)
   );
 }
 
@@ -39,33 +73,14 @@ export function getIdentity(application = {}) {
   return application?.identity || {};
 }
 
-export function normalizeOrganizationName(value = "") {
-  return String(value || "")
-    .normalize("NFKC")
-    .trim()
-    .toLowerCase()
-    .replace(/\(\s*주\s*\)/g, "")
-    .replace(/주식회사|유한회사|합자회사|합명회사|사단법인|재단법인|의료법인|학교법인/g, "")
-    .replace(/[^a-z0-9가-힣]/g, "");
-}
-
-export function getSameCompanyConflict(left = {}, right = {}) {
-  const leftName = String(getIdentity(left)?.organizationName || "").trim();
-  const rightName = String(getIdentity(right)?.organizationName || "").trim();
-  const leftKey = normalizeOrganizationName(leftName);
-  const rightKey = normalizeOrganizationName(rightName);
-  const blocked = Boolean(leftKey && rightKey && leftKey === rightKey);
-
-  return {
-    blocked,
-    leftName,
-    rightName,
-    normalizedOrganizationName: blocked ? leftKey : "",
-  };
+export const normalizeOrganizationName = companyPolicy.normalizeCompanyName;
+export function getSameCompanyConflict(left = {}, right = {}, aliases = {}) {
+  const decision = companyPolicy.companyPairDecision(left, right, aliases);
+  return {...decision,leftName:left.identity?.organizationName || "",rightName:right.identity?.organizationName || ""};
 }
 
 export function isSameCompanyPair(left = {}, right = {}) {
-  return getSameCompanyConflict(left, right).blocked;
+  return getSameCompanyConflict(left, right).code === "SAME_COMPANY";
 }
 
 export function normalizeArray(value) {
@@ -248,6 +263,7 @@ export function getMatchingPauseReasonLabel(application = {}) {
   };
 
   if (nextRoundStatus === "admin_review") {
+    if (pauseReason === "cancellation_review") return "만남 취소 · 보증금 심사 대기";
     const noResponseReasons = new Set(["proposal_no_response", "proposal_expired", "schedule_no_response", "schedule_expired", "schedule_first_choice", "schedule_counterpart_choice"]);
     if (noResponseReasons.has(pauseReason)) return `${getPenaltyReasonLabel(pauseReason)}로 운영자 검토 대기`;
     return "기타 운영자 검토 · 상세 원인 확인 필요";
@@ -264,14 +280,7 @@ export function getNoResponseReviewState(application = {}) {
   const stats = getPenaltyStats(application);
   const isCurrentlyPaused = matchingStatus === "paused";
   const isAdminReviewPause = isCurrentlyPaused && nextRoundStatus === "admin_review";
-  const pauseReason = String(application?.matchingPauseReason || "");
-  const expiredReason = String(application?.currentProposal?.expiredReason || application?.schedule?.expiredReason || "");
-  const noResponseReasons = new Set(["proposal_no_response", "proposal_expired", "schedule_no_response", "schedule_expired", "schedule_first_choice", "schedule_counterpart_choice"]);
-  const hasLegacyNoResponseEvidence =
-    noResponseReasons.has(expiredReason) ||
-    ["proposal_expired", "schedule_expired", "counterpart_expired"].includes(String(application?.scheduleStatus || "")) ||
-    (String(application?.penaltyStats?.lastAdminDecision || "") === "review_held" && stats.totalNoResponseCount > 0);
-  const isCurrentAdminReview = isAdminReviewPause && (noResponseReasons.has(pauseReason) || hasLegacyNoResponseEvidence);
+  const isCurrentAdminReview = isCurrentNoResponseAdminReview(application);
   const currentProposalStatus = String(application?.currentProposal?.status || application?.currentProposal?.response || "");
   const hasActiveProposal = Boolean(application?.currentProposal?.candidateApplicationId) &&
     !["expired", "declined", "cancelled", "completed"].includes(currentProposalStatus);
@@ -281,7 +290,7 @@ export function getNoResponseReviewState(application = {}) {
   else if (!isActiveApplication(application)) restoreBlockReason = "탈퇴·거절 등 이용 중지 상태입니다.";
   else if (!isFullyApprovedApplication(application)) restoreBlockReason = "프로필 승인 상태를 먼저 확인해야 합니다.";
   else if (!isIdentityVerifiedApplication(application)) restoreBlockReason = "본인인증을 먼저 완료해야 합니다.";
-  else if (!isDepositConfirmed(application)) restoreBlockReason = "예치금 잔액 또는 상태를 먼저 정상화해야 합니다.";
+  else if (!isMatchingDepositEligible(application?.deposit || {},application)) restoreBlockReason = "예치금 잔액 또는 상태를 먼저 정상화해야 합니다.";
   else if (hasActiveProposal) restoreBlockReason = "진행 중인 매칭 제안이 있어 바로 복귀할 수 없습니다.";
 
   let recommendation = "현재 제한은 없으며 과거 기록만 참고하면 됩니다.";
@@ -368,7 +377,7 @@ export function getApplicationName(application = {}) {
 }
 
 export function getProfilePhoto(application = {}) {
-  return getIdentity(application)?.representativePhoto?.url || "";
+  return publicProfilePolicy.publicProfilePhotos(getIdentity(application))[0]?.url || "";
 }
 
 export function getRoundId(application = {}) {
@@ -408,30 +417,11 @@ export function isDepositConfirmed(application = {}) {
 }
 
 export function isTwoWeeksTestApplication(application = {}) {
-  const basic = getBasic(application);
-  const identity = application?.phoneIdentityVerification || {};
-  const basicPhone = normalizePhone(basic?.phoneNormalized || basic?.phone || "");
-  const verifiedPhone = normalizePhone(identity?.phone || "");
-
-  return isTwoWeeksTestPhone(basicPhone || verifiedPhone);
+  return matchingIdentityPolicy.isTwoWeeksMatchingTestApplication(application);
 }
 
 export function isIdentityVerifiedApplication(application = {}) {
-  const basic = getBasic(application);
-  const identity = application?.phoneIdentityVerification || {};
-  const basicPhone = normalizePhone(basic?.phoneNormalized || basic?.phone || "");
-  const verifiedPhone = normalizePhone(identity?.phone || "");
-
-  // 고정된 QA 번호 3개만 운영환경에서도 PortOne 본인인증 예외로 인정한다.
-  if (isTwoWeeksTestApplication(application)) return true;
-
-  return (
-    identity?.verified === true &&
-    basic?.phoneVerified === true &&
-    basic?.phoneVerificationSkipped !== true &&
-    Boolean(basicPhone) &&
-    verifiedPhone === basicPhone
-  );
+  return matchingIdentityPolicy.hasTwoWeeksMatchingIdentity(application);
 }
 
 export function getIdentityVerificationLabel(application = {}) {
@@ -467,50 +457,42 @@ export function isApplicationCompletionEligible(application = {}) {
   return !getApplicationCompletionBlockReason(application);
 }
 
-export function isMatchAvailableApplication(application = {}) {
-  const matchingStatus = String(application?.matchingStatus || "not_ready");
-  const currentProposalStatus = String(application?.currentProposal?.status || application?.currentProposal?.response || "");
-  const hasCurrentProposal = Boolean(application?.currentProposal?.candidateApplicationId) &&
-    !["expired", "declined", "cancelled", "canceled", "completed"].includes(currentProposalStatus);
-
-  return (
-    isActiveApplication(application) &&
-    isFullyApprovedApplication(application) &&
-    isIdentityVerifiedApplication(application) &&
-    isDepositConfirmed(application) &&
-    !hasCurrentProposal &&
-    matchingStatus === "not_started"
-  );
-}
-
-
+// Keep the matching-pool UI and the final Firestore recheck on one policy.
+// Legacy applications without availability/round status are still accepted,
+// but an explicit pause, hold, or sanction must never silently be ignored.
 export function getMatchingAvailabilityBlockReason(application = {}) {
+  if (companyPolicy.isSafetyHeld(application)) return "운영자 안전 검토로 신규 매칭 보류";
   if (!isActiveApplication(application)) return "이용 중지 상태";
   if (!isFullyApprovedApplication(application)) return "프로필 승인 상태 확인 필요";
   if (!isIdentityVerifiedApplication(application)) return "본인인증 필요";
-  if (!isDepositConfirmed(application)) return "예치금 확인 필요";
-  const currentProposalStatus = String(application?.currentProposal?.status || application?.currentProposal?.response || "");
-  const hasActiveProposal = Boolean(application?.currentProposal?.candidateApplicationId) &&
-    !["expired", "declined", "cancelled", "canceled", "completed"].includes(currentProposalStatus);
-  if (hasActiveProposal) return "진행 중인 매칭 제안 있음";
+  if (!isMatchingDepositEligible(application?.deposit || {},application)) return "기존 차감 보증금 보충 필요";
+  if (isMatchingRestricted(application)) return "회원 제재로 매칭 제한 중";
 
-  if (String(application?.nextRoundStatus || "") === "admin_review") {
-    return "무응답 운영자 검토 필요";
-  }
+  const proposal = application?.currentProposal || {};
+  if (proposalDecision.hasOpenProposalPointer(proposal)) return "진행 중인 매칭 제안 있음";
+
+  const nextRound = String(application?.nextRoundStatus || "");
+  if (nextRound === "admin_review") return "무응답 운영자 검토 필요";
+  if (nextRound && nextRound !== "ready") return `다음 회차 상태: ${getMatchingPauseReasonLabel(application)}`;
+
+  const availability = String(application?.matchingAvailability || "");
+  if (availability && availability !== "active") return `매칭 참여 ${availability === "paused" ? "일시정지" : "중단"} 상태`;
 
   const matchingStatus = String(application?.matchingStatus || "not_ready");
-  if (matchingStatus !== "not_started") {
-    return `현재 상태: ${STATUS_LABELS[matchingStatus] || matchingStatus}`;
-  }
-
+  if (matchingStatus !== "not_started") return `현재 상태: ${STATUS_LABELS[matchingStatus] || matchingStatus}`;
   return "";
 }
+
+export function isMatchAvailableApplication(application = {}) {
+  return !getMatchingAvailabilityBlockReason(application);
+}
+
 
 export function getMatchingDisplayStatus(application = {}) {
   if (!isActiveApplication(application)) return application?.matchingStatus || "cancelled";
   if (!isFullyApprovedApplication(application)) return "not_ready";
   if (!isIdentityVerifiedApplication(application)) return "not_ready";
-  if (!isDepositConfirmed(application)) return "not_ready";
+  if (!isMatchingDepositEligible(application?.deposit || {},application)) return "not_ready";
   return application?.matchingStatus || "not_started";
 }
 
@@ -587,15 +569,21 @@ function getInternalRankingAdjustment(male = {}, female = {}) {
   };
 }
 
-export function getPairScore(male = {}, female = {}) {
-  const baseScore = calculateMatchingCompatibility(male, female);
-  const sameCompany = getSameCompanyConflict(male, female);
+export function getPairScore(male = {}, female = {}, aliases = {}) {
+  const baseScore = calculateMatchingCompatibility(male, female) || {complete: false, total: 0, reasons: [], blockers: [], breakdown: {}};
+  const sameCompany = getSameCompanyConflict(male, female, aliases);
   // 기본 조건 충돌은 관리자가 확인 후 수동으로 제안할 수 있지만,
   // 동일 회사는 명시적인 매칭 금지 조건으로 유지합니다.
-  const compatibilityConflicts = baseScore.blockers || [];
+  const compatibilityConflicts = [...(baseScore.blockers || []),
+    ...(sameCompany.requiresConfirmation ? [{code:sameCompany.code,label:sameCompany.message}] : [])];
   const hardBlockers = sameCompany.blocked
-    ? [{ code: "SAME_COMPANY", label: "동일 회사" }]
+    ? [{ code: sameCompany.code, label: sameCompany.code === "SAME_COMPANY" ? "동일 회사" : "회사 정보 확인 필요" }]
     : [];
+  for(const label of [...new Set([...experience.strictConflicts(male,female),...experience.strictConflicts(female,male)])])hardBlockers.push({code:"MEMBER_REQUIREMENT",label});
+  for (const app of [male, female]) {
+    const issue = publicProfilePolicy.proposalProfileIssue(app);
+    if (issue) hardBlockers.push({code:"PROFILE_UNAVAILABLE", label:`${getApplicationName(app)} · ${issue}`});
+  }
   const blockers = [...compatibilityConflicts, ...hardBlockers];
   const checkedScore = {
     ...baseScore,
@@ -618,8 +606,8 @@ export function getPairScore(male = {}, female = {}) {
 }
 
 export function buildHighScorePairs(applications = [], limitCount = 999, options = {}) {
-  const males = applications.filter((item) => isMale(item) && isMatchAvailableApplication(item));
-  const females = applications.filter((item) => isFemale(item) && isMatchAvailableApplication(item));
+  const males = applications.filter((item) => isMale(item) && !experience.isTestMember(item) && isMatchAvailableApplication(item));
+  const females = applications.filter((item) => isFemale(item) && !experience.isTestMember(item) && isMatchAvailableApplication(item));
   const candidatePairs = [];
   const excludedPairKeys = options?.excludedPairKeys instanceof Set ? options.excludedPairKeys : new Set(options?.excludedPairKeys || []);
 
@@ -628,8 +616,8 @@ export function buildHighScorePairs(applications = [], limitCount = 999, options
       // 수동 후보와 저장 단계에서 적용하는 동일 회차 조건을 자동 매칭에도 적용합니다.
       if (getRoundId(male) !== getRoundId(female)) return;
       if (excludedPairKeys.has(`${male.id}__${female.id}`)) return;
-      const score = getPairScore(male, female);
-      if (!score.complete || !score.eligible) return;
+      const score = getPairScore(male, female, options.aliases);
+      if (!score?.complete || !score?.eligible) return;
       candidatePairs.push({ male, female, score });
     });
   });
@@ -688,6 +676,19 @@ export function makeStats(applications = [], responses = [], matches = []) {
   };
 }
 
+export function isDedicatedQaApplication(application = {}) {
+  const basic = getBasic(application);
+  const phone = basic.phoneNormalized || basic.phone || application.phoneIdentityVerification?.phone;
+  return matchingIdentityPolicy.isReservedTwoWeeksTestPhone(phone) &&
+    (application.testMode === true || application.phoneIdentityVerification?.provider === "TEST_OTP");
+}
+
+export function canApproveDedicatedQaApplication(application = {}) {
+  return isDedicatedQaApplication(application) &&
+    ["applied", "approved"].includes(application.status) &&
+    ["", "pending", "reviewing"].includes(application.reviewStatus || "");
+}
+
 export function getSearchText(application = {}) {
   const basic = getBasic(application);
   const identity = getIdentity(application);
@@ -698,6 +699,9 @@ export function getSearchText(application = {}) {
     basic.nickname,
     basic.phone,
     basic.phoneNormalized,
+    application.phoneIdentityVerification?.phone,
+    application.phoneNormalized,
+    application.phone,
     basic.birthYear,
     basic.age,
     basic.gender,
@@ -713,4 +717,15 @@ export function getSearchText(application = {}) {
     .filter(Boolean)
     .join(" ")
     .toLowerCase();
+}
+
+export function matchesApplicationSearch(application, keyword) {
+  if (!keyword) return true;
+  if (getSearchText(application).includes(keyword)) return true;
+  if (!/^\+?[\d\s()-]+$/.test(keyword)) return false;
+  const phone = normalizePhone(keyword);
+  if (!phone) return false;
+  const basic = getBasic(application);
+  return [basic.phone, basic.phoneNormalized, application.phoneIdentityVerification?.phone,
+    application.phone, application.phoneNormalized].some((value) => normalizePhone(value).includes(phone));
 }

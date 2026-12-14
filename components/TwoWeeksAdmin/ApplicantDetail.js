@@ -1,3 +1,6 @@
+import {MemberExperienceReview} from "./ExperienceManagement";
+import CompanyReviewPanel from "./CompanyReviewPanel";
+import MemberSafetyPanel from "./MemberSafetyPanel";
 import { useState } from "react";
 import { serverTimestamp } from "firebase/firestore";
 import { ActionButton, FieldRow, Section } from "./AdminCommon";
@@ -60,7 +63,7 @@ export default function ApplicantDetail({
     <div className="grid gap-4">
       {!identityVerified ? (
         <div className="border border-rose-200 bg-rose-50 px-4 py-3 text-sm font-bold leading-6 text-rose-800">
-          본인인증이 완료되지 않은 신청자입니다. 승인·예치금 확인·매칭 참여 처리는 본인인증 완료 후 가능합니다.
+          본인인증이 완료되지 않은 신청자입니다. 승인·만남 보증금 확인·매칭 참여 처리는 본인인증 완료 후 가능합니다.
         </div>
       ) : null}
       {!profilePhotosReady ? (
@@ -150,7 +153,9 @@ export default function ApplicantDetail({
 
       <NoResponseReviewPanel application={application} onUpdate={onUpdate} busy={busy} />
 
-      <Section title="신청 완료/보완 문자" desc="신규 회원은 프로필 사진 최소 3장, 입금 확인과 운영자 검토가 모두 끝났을 때 신청 완료 문자를 보냅니다. 기존 승인 1~2장 회원은 예외입니다.">
+      <CompanyReviewPanel application={application}/>
+      <MemberSafetyPanel application={application}/>
+      <Section title="신청 완료/보완 문자" desc="신규 회원은 사진과 본인인증·프로필 검토가 완료되면 신청 완료 문자를 보냅니다. 이용료와 보증금은 양쪽 수락 후 일정 조율 전에 안내합니다. 기존 승인 1~2장 회원은 예외입니다.">
         <div className="grid gap-3 lg:grid-cols-[1fr_1.3fr]">
           <div className="border border-zinc-200 p-3">
             <div className="mb-3 text-xs font-black text-zinc-400">신청 완료 처리</div>
@@ -160,14 +165,14 @@ export default function ApplicantDetail({
                 onClick={() => onCompleteWithSms?.(application)}
                 tone="good"
               >
-                신청완료 + 문자
+                {application.applicationCompletedSms?.status === "failed" ? "신청 완료 문자 재발송" : "신청완료 + 문자"}
               </ActionButton>
               <ActionButton
                 disabled={busy || !identityVerified || !profilePhotosReady}
                 onClick={() => onApproveWithSms(application)}
                 tone="light"
               >
-                프로필승인+예치금안내
+                프로필 승인 + 문자
               </ActionButton>
             </div>
           </div>
@@ -193,6 +198,7 @@ export default function ApplicantDetail({
         </div>
       </Section>
 
+      <MemberExperienceReview key={application.id} app={application}/>
       <Section title="운영 상태 변경" desc="검토, 입금, 매칭 상태를 수동으로 변경합니다.">
         <div className="grid gap-3 md:grid-cols-3">
           <div className="border border-zinc-200 p-3">
@@ -210,7 +216,7 @@ export default function ApplicantDetail({
             <div className="flex flex-wrap gap-2">
               <ActionButton disabled={busy} onClick={() => onUpdate(application.id, { "deposit.status": "pending", updatedAt: serverTimestamp() })} tone="light">대기</ActionButton>
               <ActionButton disabled={busy || !identityVerified} onClick={() => onUpdate(application.id, { "deposit.status": "confirmed", "deposit.confirmedAt": serverTimestamp(), updatedAt: serverTimestamp() })} tone="good">확인</ActionButton>
-              <span className="inline-flex items-center px-1 text-xs font-bold text-zinc-400">반환은 예치금관리에서 처리</span>
+              <span className="inline-flex items-center px-1 text-xs font-bold text-zinc-400">반환은 만남 보증금관리에서 처리</span>
             </div>
           </div>
 

@@ -1,9 +1,10 @@
+import experienceStyles from "../TwoWeeksShared/Experience.module.css";
 import Head from "next/head";
 import { useRouter } from "next/router";
-import { useEffect, useMemo, useState } from "react";
-import { signInAnonymously } from "firebase/auth";
-import { getFunctions, httpsCallable } from "firebase/functions";
-import { auth } from "firebaseConfig";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { httpsCallable } from "firebase/functions";
+import { getFeedbackFunctionCandidates, callFeedbackWithAvailableAuth } from "lib/twoWeeksFeedbackAuth";
+import ImportantActionDialog from "../TwoWeeksShared/ImportantActionDialog";
 
 const MEETING_RESULT_OPTIONS = [
   {
@@ -76,18 +77,6 @@ const FEEDBACK_WINDOW_MS = 48 * 60 * 60 * 1000;
 
 function cx(...classes) {
   return classes.filter(Boolean).join(" ");
-}
-
-async function ensureAuth() {
-  if (auth.currentUser) return auth.currentUser;
-
-  try {
-    const credential = await signInAnonymously(auth);
-    return credential.user;
-  } catch (error) {
-    console.warn("[TwoWeeksFeedback] anonymous auth unavailable:", error?.code || error?.message || error);
-    return null;
-  }
 }
 
 function getTokenEntry(match = {}, token = "") {
@@ -280,7 +269,7 @@ function Row({ label, value }) {
   );
 }
 
-function SubmittedView({ feedback, finalMeeting, onBackToDashboard, onOpenReview, reviewBusy = false }) {
+function SubmittedView({ feedback, feedbackStatus = "", finalMeeting, onBackToDashboard, onOpenReview, reviewBusy = false }) {
   const noShow = feedback?.noShow || {};
   const selfNoShow = feedback?.selfNoShow || {};
 
@@ -288,10 +277,14 @@ function SubmittedView({ feedback, finalMeeting, onBackToDashboard, onOpenReview
     <div className="rounded-xl border border-solid border-[#dfe3e8] bg-white p-5 shadow-sm">
       <div className="rounded-xl bg-emerald-50 p-4">
         <div className="text-[20px] font-bold tracking-[-0.04em] text-emerald-900">
-          피드백 제출이 완료되었습니다
+          만남 결과가 접수됐어요
         </div>
         <p className="mt-2 break-keep text-[13px] font-semibold leading-6 text-emerald-800">
-          남겨주신 내용은 다음 매칭과 만남 운영에 반영됩니다.
+          {feedbackStatus === "completed"
+            ? "두 분의 응답이 접수됐어요. 신청현황에서 결과를 확인해주세요."
+            : feedbackStatus === "issue_reported"
+              ? "만남 상황을 운영자가 확인하고 있어요."
+              : "내 선택이 접수됐어요. 상대방의 선택을 기다리는 중이에요."}
         </p>
       </div>
 
@@ -374,7 +367,12 @@ export default function TwoWeeksFeedbackPage() {
   const { matchId: routeMatchId, token: routeToken } = router.query;
 
   const [loading, setLoading] = useState(true);
+  const [loadingStep, setLoadingStep] = useState("인증 세션 연결 중");
+  const [loadingSlow, setLoadingSlow] = useState(false);
+  const [retryCount, setRetryCount] = useState(0);
+  const feedbackFunctionsRef = useRef(null);
   const [saving, setSaving] = useState(false);
+  const [feedbackReviewOpen, setFeedbackReviewOpen] = useState(false);
   const [reviewBusy, setReviewBusy] = useState(false);
   const [error, setError] = useState("");
   const [match, setMatch] = useState(null);
@@ -386,6 +384,7 @@ export default function TwoWeeksFeedbackPage() {
   const [meetingResult, setMeetingResult] = useState("");
   const [continueMeetingIntent, setContinueMeetingIntent] = useState("");
   const [meetingMood, setMeetingMood] = useState("");
+  const [mannerScore,setMannerScore]=useState(null),[mannerDiscomfort,setMannerDiscomfort]=useState(null);
   const [discomfortReasons, setDiscomfortReasons] = useState([]);
   const [discomfortOtherText, setDiscomfortOtherText] = useState("");
   const [memo, setMemo] = useState("");
@@ -422,6 +421,12 @@ export default function TwoWeeksFeedbackPage() {
   }, []);
 
   useEffect(() => {
+    if (!loading) { setLoadingSlow(false); return undefined; }
+    const timer = window.setTimeout(() => setLoadingSlow(true), 8000);
+    return () => window.clearTimeout(timer);
+  }, [loading, retryCount]);
+
+  useEffect(() => {
     if (!router.isReady) return;
 
     async function load() {
@@ -448,17 +453,22 @@ export default function TwoWeeksFeedbackPage() {
       }
 
       setLoading(true);
+      setLoadingStep("인증 세션 연결 중");
+      setLoadingSlow(false);
       setError("");
       setAccessToken(cleanToken);
+      feedbackFunctionsRef.current = null;
 
       try {
-        await ensureAuth();
-
-        // 신규/구형 URL 모두 token을 서버에서 확인한다.
-        // 신청현황 상대경로도 함께 받아 localhost/preview origin을 그대로 유지한다.
-        const functions = getFunctions(undefined, "asia-northeast3");
-        const resolveAccess = httpsCallable(functions, "resolveTwoWeeksFeedbackAccess");
-        const resolved = await resolveAccess({ token: cleanToken });
+        const candidateFunctions = await getFeedbackFunctionCandidates();
+        setLoadingStep("피드백 권한 확인 중");
+        // Both the authenticated QA session and ordinary verified session are
+        // checked by the server against the owner of this one-time link.
+        const { result: resolved, functions } = await callFeedbackWithAvailableAuth(
+          candidateFunctions, "resolveTwoWeeksFeedbackAccess", { token: cleanToken }
+        );
+        feedbackFunctionsRef.current = functions;
+        setLoadingStep("만남 기록 불러오는 중");
         const resolvedMatchId = String(resolved?.data?.matchId || "").trim();
         if (resolvedMatchId) cleanMatchId = resolvedMatchId;
         if (resolved?.data?.dashboardPath) {
@@ -498,7 +508,7 @@ export default function TwoWeeksFeedbackPage() {
     }
 
     load();
-  }, [router.isReady, routeMatchId, routeToken]);
+  }, [router.isReady, routeMatchId, routeToken, retryCount]);
 
   const validate = () => {
     if (!meetingResult) return "오늘 실제로 만남이 진행되었는지 선택해주세요.";
@@ -529,7 +539,17 @@ export default function TwoWeeksFeedbackPage() {
     return "";
   };
 
+  const openFeedbackReview = () => {
+    if (saving || submittedFeedback) return;
+    const validationError = validate();
+    if (validationError) return window.alert(validationError);
+    if (!match?.id || !applicationId || !accessToken) return window.alert("피드백 저장 정보를 확인할 수 없습니다.");
+    if (feedbackExpired) return window.alert("피드백 제출 기한이 종료되었습니다. 이번 만남은 연락처 공개 없이 처리됩니다.");
+    setFeedbackReviewOpen(true);
+  };
+
   const handleSubmit = async () => {
+    if (saving || submittedFeedback) return;
     const validationError = validate();
     if (validationError) {
       alert(validationError);
@@ -549,9 +569,8 @@ export default function TwoWeeksFeedbackPage() {
     setSaving(true);
 
     try {
-      await ensureAuth();
-
-      const functions = getFunctions(undefined, "asia-northeast3");
+      const functions = feedbackFunctionsRef.current;
+      if (!functions) throw new Error("인증 정보가 만료됐습니다. 피드백 화면을 다시 열어주세요.");
       const submitFeedback = httpsCallable(functions, "submitTwoWeeksFeedback");
       const submitResult = await submitFeedback({
         token: accessToken,
@@ -560,6 +579,7 @@ export default function TwoWeeksFeedbackPage() {
           continueMeetingIntent: meetingResult === "met" ? continueMeetingIntent : "",
           contactShareConsent: meetingResult === "met" && continueMeetingIntent === "yes",
           meetingMood: meetingResult === "met" ? meetingMood : "",
+          ...(meetingResult==="met"?{mannerScore,mannerDiscomfort}:{}),
           discomfortReasons:
             meetingResult === "met" && meetingMood === "uncomfortable"
               ? discomfortReasons
@@ -595,11 +615,13 @@ export default function TwoWeeksFeedbackPage() {
       };
       setMatch((current) => ({
         ...(current || {}),
+        feedbackStatus: submitResult?.data?.feedbackStatus || current?.feedbackStatus || "",
         feedbacks: {
           ...(current?.feedbacks || {}),
           [applicationId]: submitted,
         },
       }));
+      setFeedbackReviewOpen(false);
     } catch (saveError) {
       console.error("[TwoWeeksFeedback] save error:", saveError);
       const message =
@@ -622,8 +644,8 @@ export default function TwoWeeksFeedbackPage() {
     if (!accessToken) return alert("후기 작성 정보를 확인할 수 없습니다.");
     setReviewBusy(true);
     try {
-      await ensureAuth();
-      const functions = getFunctions(undefined, "asia-northeast3");
+      const functions = feedbackFunctionsRef.current;
+      if (!functions) throw new Error("피드백 링크를 다시 열어주세요.");
       const ensureReviewAccess = httpsCallable(functions, "ensureTwoWeeksReviewAccess");
       const result = await ensureReviewAccess({ feedbackToken: accessToken });
       if (result?.data?.alreadySubmitted) {
@@ -644,16 +666,16 @@ export default function TwoWeeksFeedbackPage() {
   return (
     <>
       <Head>
-        <title>투윅스 만남 피드백</title>
+        <title>투윅스 만남 결과</title>
       </Head>
 
       <main className="min-h-screen bg-[#f0f2f5] px-4 py-6 text-[#1c1e21]">
         <div className="mx-auto grid w-full max-w-2xl gap-4">
           <div className="rounded-xl bg-white p-5 shadow-sm">
             <div className="text-[12px] font-bold uppercase tracking-[0.18em] text-[#1877f2]">2WEEKS FEEDBACK</div>
-            <h1 className="mt-2 text-[28px] font-bold tracking-[-0.05em]">만남 피드백</h1>
+            <h1 className="mt-2 text-[28px] font-bold tracking-[-0.05em]">만남 후, 당신의 선택은?</h1>
             <p className="mt-2 break-keep text-[14px] font-semibold leading-6 text-[#65676b]">
-              피드백은 다음 매칭 품질과 노쇼·불편 상황 확인에 활용됩니다. 상대에게 내 피드백 내용은 공개되지 않습니다.
+              만남 결과와 다음 만남 의사를 선택해주세요. 내 응답 내용은 상대에게 공개되지 않아요.
             </p>
           </div>
 
@@ -692,16 +714,33 @@ export default function TwoWeeksFeedbackPage() {
           ) : null}
 
           {loading ? (
-            <div className="rounded-xl bg-white p-8 text-center text-[14px] font-bold text-[#65676b]">
-              피드백 정보를 불러오는 중입니다.
+            <div role="status" aria-live="polite" className="rounded-2xl bg-white p-8 shadow-sm">
+              <div className="flex items-center gap-4">
+                <span aria-hidden="true" className="inline-block h-10 w-10 shrink-0 animate-spin rounded-full border-4 border-[#e3ecfc] border-t-[#3168d9]" />
+                <div className="min-w-0">
+                  <div className="text-[17px] font-extrabold text-[#193451]">피드백을 준비하고 있어요</div>
+                  <div className="mt-1 text-[13px] font-medium text-[#61778f]">{loadingStep}</div>
+                </div>
+              </div>
+              <div className="mt-6 h-2 overflow-hidden rounded-full bg-[#eaf0fa]">
+                <div className="h-full w-1/2 animate-pulse rounded-full bg-[#3168d9]" />
+              </div>
+              {loadingSlow ? (
+                <p className="mt-4 break-keep text-[12px] leading-5 text-[#61778f]">서버 응답이 평소보다 늦어지고 있어요. 기존 피드백 링크를 확인하는 데 시간이 걸릴 수 있습니다.</p>
+              ) : null}
             </div>
           ) : error ? (
             <div className="rounded-xl border border-solid border-rose-200 bg-white p-6">
               <div className="text-[20px] font-bold text-rose-700">피드백을 열 수 없습니다</div>
               <p className="mt-2 break-keep text-[14px] font-semibold leading-6 text-[#65676b]">{error}</p>
+              <p className="mt-3 text-[12px] leading-5 text-[#64748b]">본인 신청현황과 피드백 링크가 같은 인증 계정인지 확인해주세요. 테스트 계정은 승인된 QA 세션에서 열어야 합니다.</p>
+              <div className="mt-5 flex flex-wrap gap-2">
+                <button type="button" onClick={() => setRetryCount((count) => count + 1)} className="min-h-[44px] flex-1 rounded-xl bg-[#3168d9] px-4 py-2 text-[13px] font-bold text-white">다시 시도</button>
+                <button type="button" onClick={handleBackToDashboard} className="min-h-[44px] flex-1 rounded-xl border border-[#d6e0ec] px-4 py-2 text-[13px] font-bold text-[#254b7a]">신청현황에서 인증하기</button>
+              </div>
             </div>
           ) : submittedFeedback ? (
-            <SubmittedView feedback={submittedFeedback} finalMeeting={finalMeeting} onBackToDashboard={handleBackToDashboard} onOpenReview={handleOpenReview} reviewBusy={reviewBusy} />
+            <SubmittedView feedback={submittedFeedback} feedbackStatus={match?.feedbackStatus || ""} finalMeeting={finalMeeting} onBackToDashboard={handleBackToDashboard} onOpenReview={handleOpenReview} reviewBusy={reviewBusy} />
           ) : feedbackExpired ? (
             <div className="rounded-xl border border-solid border-[#dfe3e8] bg-white p-5 shadow-sm">
               <div className="text-[20px] font-bold tracking-[-0.04em] text-[#1c1e21]">이번 피드백 접수가 마감되었습니다</div>
@@ -745,6 +784,34 @@ export default function TwoWeeksFeedbackPage() {
               {meetingResult === "met" ? (
                 <>
                   <div className="rounded-xl border border-solid border-[#dfe3e8] bg-white p-5 shadow-sm">
+                    <fieldset className="mb-5 min-w-0 space-y-3 border-b border-solid border-slate-200 pb-4">
+                      <legend className="mb-1 text-base font-bold">만남 매너는 어떠셨나요? <span className="text-sm font-normal text-slate-600">선택</span></legend>
+                      <div className="grid grid-cols-5 gap-1.5 sm:gap-2">
+                        {[1, 2, 3, 4, 5].map((score) => (
+                          <button
+                            key={score}
+                            type="button"
+                            aria-pressed={mannerScore === score}
+                            onClick={() => setMannerScore((current) => current === score ? null : score)}
+                            className={experienceStyles.action + " min-h-11 rounded-lg border border-solid px-0.5 text-sm font-semibold " + (mannerScore === score ? "border-[#275db0] bg-[#edf4ff] text-[#214e94]" : "border-slate-300 text-slate-700 hover:bg-slate-50")}
+                          >
+                            {score}점
+                          </button>
+                        ))}
+                      </div>
+                      <label className="grid gap-1.5 text-sm font-semibold">
+                        불편한 일이 있었나요?
+                        <select
+                          className={experienceStyles.control + " min-h-11 w-full px-3 font-normal"}
+                          value={mannerDiscomfort === null ? "" : String(mannerDiscomfort)}
+                          onChange={(event) => setMannerDiscomfort(event.target.value === "" ? null : event.target.value === "true")}
+                        >
+                          <option value="">선택 안 함</option>
+                          <option value="false">없었어요</option>
+                          <option value="true">있었어요</option>
+                        </select>
+                      </label>
+                    </fieldset>
                     <div className="text-[18px] font-bold">상대방과 만남을 이어가시겠어요?</div>
                     <p className="mt-2 break-keep text-[12px] font-semibold leading-5 text-[#65676b]">
                       두 분 모두 이어가기를 선택한 경우에만 결과보기에서 서로의 연락처가 공개됩니다. 한쪽이라도 선택하지 않으면 연락처는 공개되지 않습니다.
@@ -898,7 +965,7 @@ export default function TwoWeeksFeedbackPage() {
                 <div className="rounded-xl border border-solid border-orange-200 bg-white p-5 shadow-sm">
                   <div className="text-[18px] font-bold text-orange-800">참석하지 못한 이유</div>
                   <p className="mt-2 break-keep text-[13px] font-semibold leading-6 text-[#65676b]">
-                    운영 확인 후 회원에게 설정된 예치금 전액이 차감되고 매칭이 제한될 수 있습니다. 불가피한 사유는 별도 검토합니다.
+                    운영자 확인 후 보증금 차감이나 매칭 제한이 적용될 수 있습니다. 불가피한 사유는 별도 검토합니다.
                   </p>
 
                   <div className="mt-4 grid gap-3">
@@ -939,15 +1006,45 @@ export default function TwoWeeksFeedbackPage() {
               <button
                 type="button"
                 disabled={saving}
-                onClick={handleSubmit}
+                onClick={openFeedbackReview}
                 className="min-h-[54px] rounded-xl bg-[#1877f2] px-5 py-3 text-[15px] font-bold text-white shadow-sm transition hover:bg-[#166fe5] disabled:cursor-not-allowed disabled:opacity-60"
               >
-                {saving ? "저장 중..." : "피드백 제출하기"}
+                {saving ? "저장 중..." : "만남 결과 제출하기"}
               </button>
             </div>
           )}
         </div>
       </main>
+      <ImportantActionDialog
+        open={feedbackReviewOpen && !submittedFeedback}
+        title="이 선택으로 제출할까요?"
+        description="제출 후 수정할 수 없습니다."
+        sections={[
+          { label: "실제 만남", value: getLabel(MEETING_RESULT_OPTIONS, meetingResult) },
+          ...(meetingResult === "met" ? [
+            { label: "추후 만남·연락처 공개 의사", value: getLabel(CONTACT_CONNECTION_OPTIONS, continueMeetingIntent) },
+            { label: "만남 분위기", value: getLabel(MOOD_OPTIONS, meetingMood) },
+            ...(meetingMood === "uncomfortable" ? [{ label: "불편했던 이유", items: discomfortReasons.map((code) => getLabel(DISCOMFORT_REASON_OPTIONS, code)) }] : []),
+            ...(memo.trim() ? [{ label: "남긴 의견", value: memo.trim() }] : []),
+          ] : meetingResult === "counterpart_no_show" ? [
+            { label: "미도착 상황", value: getLabel(NO_SHOW_OPTIONS, noShowSituation) },
+            { label: "대기 시간", value: `${waitedMinutes}분` },
+            { label: "내 도착 상황", value: getLabel(ARRIVAL_OPTIONS, arrivalStatus) },
+            ...(noShowMemo.trim() ? [{ label: "남긴 의견", value: noShowMemo.trim() }] : []),
+          ] : meetingResult === "self_no_show" ? [
+            { label: "불참 사유", value: getLabel(SELF_NO_SHOW_REASONS, selfNoShowReason) },
+            ...(selfNoShowMemo.trim() ? [{ label: "남긴 의견", value: selfNoShowMemo.trim() }] : []),
+          ] : []),
+        ]}
+        notice={meetingResult === "met" && continueMeetingIntent === "yes"
+          ? "상대방도 만남을 이어가고 싶다고 선택한 경우에만 서로의 연락처가 공개됩니다. 제출 후 변경할 수 없습니다."
+          : "제출 결과는 만남 및 다음 매칭 처리에 반영되며 수정할 수 없습니다."}
+        confirmLabel="이 내용으로 제출하기"
+        cancelLabel="다시 수정하기"
+        busy={saving}
+        onClose={() => { if (!saving) setFeedbackReviewOpen(false); }}
+        onConfirm={handleSubmit}
+      />
     </>
   );
 }

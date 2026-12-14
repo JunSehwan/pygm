@@ -1,6 +1,10 @@
+const {sanitizePublicCandidate} = require("./twoWeeksPublicProfilePolicy");
 const { onCall, HttpsError } = require("firebase-functions/v2/https");
 const admin = require("firebase-admin");
 const { assertApplicationOwner } = require("./twoWeeksCallerAuth");
+const { getTwoWeeksFeedbacks } = require("./twoWeeksFeedbackPrivateStore");
+const { currentPairPointerMatches } = require("./twoWeeksProposalDecisionPolicy");
+const { canReadMatchedProfile } = require("./twoWeeksFeedbackProfileAccess");
 
 if (!admin.apps.length) {
   admin.initializeApp();
@@ -11,7 +15,7 @@ function safeString(value = "") {
 }
 
 function sanitizePhoto(photo = {}) {
-  const url = safeString(photo?.url || photo?.downloadURL || photo?.originalUrl || "");
+  const url = safeString(typeof photo === "string" ? photo : photo?.url || photo?.downloadURL || photo?.originalUrl || "");
 
   if (!url) {
     return {
@@ -36,61 +40,11 @@ function normalizeArray(value) {
   return Array.isArray(value) ? value.filter(Boolean) : [];
 }
 
-async function hasAccepted(db, viewerApplicationId, candidateApplicationId) {
-  const responseSnap = await db
-    .collection("twoweeksProposalResponses")
-    .doc(`${viewerApplicationId}_${candidateApplicationId}`)
-    .get();
-
-  return responseSnap.exists && responseSnap.data()?.response === "accepted";
-}
-
-function isTerminalProposalStatus(value = "") {
-  return [
-    "declined",
-    "failed",
-    "expired",
-    "proposal_expired",
-    "schedule_expired",
-    "counterpart_expired",
-    "cancelled",
-    "canceled",
-  ].includes(safeString(value));
-}
-
-async function isOrganizationVisible(db, match = {}, maleApplicationId = "", femaleApplicationId = "") {
-  const status = safeString(match?.status || "");
-  const proposalStatus = safeString(match?.proposalStatus || "");
-  const scheduleStatus = safeString(match?.scheduleStatus || match?.schedule?.status || "");
-
-  if (
-    isTerminalProposalStatus(status) ||
-    isTerminalProposalStatus(proposalStatus) ||
-    isTerminalProposalStatus(scheduleStatus)
-  ) {
-    return false;
-  }
-
-  if (
-    ["mutualAccepted", "confirmed"].includes(status) ||
-    ["ready", "waiting_counterpart", "needs_final_choice", "place_pending", "confirmed"].includes(scheduleStatus)
-  ) {
-    return true;
-  }
-
-  const [maleAccepted, femaleAccepted] = await Promise.all([
-    hasAccepted(db, maleApplicationId, femaleApplicationId),
-    hasAccepted(db, femaleApplicationId, maleApplicationId),
-  ]);
-
-  return maleAccepted && femaleAccepted;
-}
-
-function buildCandidate(candidate = {}, options = {}) {
+function buildCandidate(candidate = {}) {
   const basic = candidate?.basic || {};
   const identity = candidate?.identity || {};
   const matchingPreferences = candidate?.matchingPreferences || basic?.matchingPreferences || {};
-  const organizationVisible = options.organizationVisible === true;
+
 
   return {
     id: safeString(candidate?.id || ""),
@@ -115,16 +69,23 @@ function buildCandidate(candidate = {}, options = {}) {
     },
     identity: {
       jobCategory: safeString(identity?.jobCategory || ""),
-      organizationName: organizationVisible ? safeString(identity?.organizationName || "") : "",
+      companyScale: safeString(identity?.companyScale || ""),
+      educationLevel: safeString(identity?.educationLevel || ""),
+      schoolName: "",
+      organizationName: "",
       representativePhoto: sanitizePhoto(identity?.representativePhoto),
       additionalPhotos: normalizeArray(identity?.additionalPhotos).map(sanitizePhoto).filter(Boolean),
       verificationDocument: null,
     },
+    profileTraits: {
+      mbti: safeString(candidate?.profileTraits?.mbti || ""),
+      interests: normalizeArray(candidate?.profileTraits?.interests).slice(0, 10).map((value) => safeString(value)),
+    },
     matchingPreferences: {
       marriagePlan: safeString(matchingPreferences?.marriagePlan || ""),
       childrenPlan: safeString(matchingPreferences?.childrenPlan || ""),
-      religion: safeString(matchingPreferences?.religion || ""),
-      religionPreference: safeString(matchingPreferences?.religionPreference || ""),
+      religion: candidate?.consents?.religionSensitive === true ? safeString(matchingPreferences?.religion || "") : "",
+      religionPreference: candidate?.consents?.religionSensitive === true ? safeString(matchingPreferences?.religionPreference || "") : "",
       smoking: safeString(matchingPreferences?.smoking || ""),
       smokingPreference: safeString(matchingPreferences?.smokingPreference || ""),
       drinkingFrequency: safeString(matchingPreferences?.drinkingFrequency || ""),
@@ -134,6 +95,7 @@ function buildCandidate(candidate = {}, options = {}) {
       originalPhotoRedacted: false,
       sanitizedForDashboard: true,
       source: "matched_candidate_clear_v1",
+      profileDetailsVersion: "v2",
     },
   };
 }
@@ -152,7 +114,7 @@ const getTwoWeeksMatchedCandidateProfile = onCall(
       throw new HttpsError("invalid-argument", "신청현황 접근 정보가 필요합니다.");
     }
 
-    await assertApplicationOwner(request, viewerApplicationId, { allowAdmin: false });
+    await assertApplicationOwner(request, viewerApplicationId, { allowAdmin: false, allowQaAdmin: true });
 
     const db = admin.firestore();
     const [viewerSnap, matchSnap] = await Promise.all([
@@ -164,14 +126,18 @@ const getTwoWeeksMatchedCandidateProfile = onCall(
       throw new HttpsError("not-found", "매칭 또는 신청 정보를 찾을 수 없습니다.");
     }
 
-    const match = { id: matchSnap.id, ...matchSnap.data() };
-
+    const match = { ...matchSnap.data(), id: matchSnap.id };
+    const viewer = viewerSnap.data() || {};
     const maleApplicationId = safeString(match?.maleApplicationId || "");
     const femaleApplicationId = safeString(match?.femaleApplicationId || "");
     const participantIds = [maleApplicationId, femaleApplicationId].filter(Boolean);
-
-    if (participantIds.length !== 2 || !participantIds.includes(viewerApplicationId)) {
+    if (new Set(participantIds).size !== 2 || !participantIds.includes(viewerApplicationId)) {
       throw new HttpsError("permission-denied", "해당 매칭의 참여자가 아닙니다.");
+    }
+
+    const feedbacks = match.status === "completed" ? await getTwoWeeksFeedbacks(db, matchId, match) : {};
+    if (!canReadMatchedProfile({ viewer, match, viewerFeedback: feedbacks?.[viewerApplicationId] || null })) {
+      throw new HttpsError("permission-denied", "현재 소개 또는 미완료 피드백의 상대 프로필만 확인할 수 있습니다.");
     }
 
     const candidateApplicationId =
@@ -185,33 +151,44 @@ const getTwoWeeksMatchedCandidateProfile = onCall(
       throw new HttpsError("not-found", "후보 정보를 찾을 수 없습니다.");
     }
 
-    const organizationVisible = await isOrganizationVisible(
-      db,
-      match,
-      maleApplicationId,
-      femaleApplicationId
-    );
-    const candidate = buildCandidate(
-      { id: candidateSnap.id, ...candidateSnap.data() },
-      { organizationVisible }
-    );
+    const source = {...candidateSnap.data(), id:candidateSnap.id};
+    if (source.status === "withdrawn" || source.withdrawal?.status === "completed") {
+      throw new HttpsError("not-found", "현재 소개 프로필을 확인할 수 없습니다.");
+    }
+    if (match.status !== "completed" && !currentPairPointerMatches(viewer, matchId, candidateApplicationId)) {
+      throw new HttpsError("failed-precondition", "현재 소개 정보가 바뀌었습니다. 다시 확인해주세요.");
+    }
+    if (match.status === "proposed" && source.currentProposal?.matchId &&
+        !currentPairPointerMatches(source, matchId, viewerApplicationId)) {
+      throw new HttpsError("failed-precondition", "현재 소개가 변경되었습니다. 신청현황을 다시 확인해주세요.");
+    }
+    const candidate = sanitizePublicCandidate(buildCandidate(source),[source]);
+    candidate.publicExperience = require("./twoWeeksMemberExperience").publicExtras(source);
 
-    await matchSnap.ref.update({
-      [`candidatePreviews.${viewerApplicationId}`]: candidate,
-      "securePhotoPolicy.proposalStageUsesClearPhotos": true,
-      "securePhotoPolicy.originalPhotoVisibleFromProposal": true,
-      "securePhotoPolicy.previewVersion": "clear_v1",
-      "securePhotoPolicy.upgradedAt": admin.firestore.FieldValue.serverTimestamp(),
-      "securePhotoPolicy.upgradedAtClient": new Date().toISOString(),
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-    });
-
+    // An unversioned match stays private. Only return the fields needed for an
+    // initial proposal, after confirming that this is the viewer's current pair.
+    const currentProposal = match.status === "proposed" &&
+      (!match.proposalStatus || match.proposalStatus === "proposed") &&
+      (!match.scheduleStatus || match.scheduleStatus === "not_started") &&
+      !match.finalMeeting && !match.schedule?.finalMeeting &&
+      currentPairPointerMatches(source, matchId, viewerApplicationId) &&
+      viewer.roundId === source.roundId && (!match.roundId || match.roundId === viewer.roundId) &&
+      viewer.reviewStatus === "approved" && source.reviewStatus === "approved";
+    const proposalView = currentProposal ? {
+      id: matchId, maleApplicationId, femaleApplicationId, status: "proposed",
+      proposalStatus: "proposed", scheduleStatus: "not_started",
+      proposalDecisionPolicy: match.proposalDecisionPolicy === "independent_until_both_or_deadline_v1"
+        ? "independent_until_both_or_deadline_v1" : "",
+      responseDueAtClient: safeString(match.responseDueAtClient),
+    } : null;
     return {
       ok: true,
       candidate,
+      proposalView,
+      profileMatchId: matchId,
       photoPolicy: "proposal_clear_v1",
     };
   }
 );
 
-module.exports = { getTwoWeeksMatchedCandidateProfile };
+module.exports = { getTwoWeeksMatchedCandidateProfile, buildCandidate };

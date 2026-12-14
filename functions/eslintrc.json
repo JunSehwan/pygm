@@ -4,7 +4,9 @@
     "es2021": true,
     "node": true
   },
-  "extends": ["eslint:recommended"],
+  "extends": [
+    "eslint:recommended"
+  ],
   "parserOptions": {
     "ecmaVersion": 2022
   },
@@ -12,5 +14,17 @@
     "no-unused-vars": "warn",
     "no-prototype-builtins": "off"
   },
-  "ignorePatterns": ["node_modules/**"]
+  "ignorePatterns": [
+    "node_modules/**"
+  ],
+  "overrides": [
+    {
+      "files": [
+        "**/*.mjs"
+      ],
+      "parserOptions": {
+        "sourceType": "module"
+      }
+    }
+  ]
 }

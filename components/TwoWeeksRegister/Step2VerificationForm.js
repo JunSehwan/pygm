@@ -1,4 +1,4 @@
-import { FiCheckCircle, FiInfo } from "react-icons/fi";
+import { FiCheckCircle, FiInfo, FiThumbsDown, FiThumbsUp } from "react-icons/fi";
 import ProgressBar from "./ProgressBar";
 import { COMPANY_SCALE_OPTIONS, JOB_CATEGORIES } from "./constants";
 import { ChipGroup, FileUploadBox, TextInput } from "./FormControls";
@@ -32,6 +32,23 @@ function GuideCard({ title, items, icon }) {
   );
 }
 
+function ExampleCard({ title, tone = "good", items }) {
+  const isGood = tone === "good";
+  return (
+    <div className={`rounded-3xl border p-6 shadow-[0_10px_30px_rgba(15,23,42,0.04)] ${isGood ? "border-emerald-100 bg-emerald-50/70" : "border-amber-100 bg-amber-50/70"}`}>
+      <div className={`flex items-center gap-3 text-lg font-black tracking-[-0.03em] ${isGood ? "text-emerald-900" : "text-amber-900"}`}>
+        {isGood ? <FiThumbsUp /> : <FiThumbsDown />}
+        {title}
+      </div>
+      <div className="mt-4 space-y-3">
+        {items.map((item) => (
+          <div key={item} className={`text-sm leading-6 ${isGood ? "text-emerald-900/80" : "text-amber-900/80"}`}>• {item}</div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 export default function Step2VerificationForm({ form, setForm, errors, onNext }) {
   const update = (key, value) => setForm((prev) => ({ ...prev, [key]: value }));
 
@@ -46,13 +63,14 @@ export default function Step2VerificationForm({ form, setForm, errors, onNext })
               프로필 사진과 인증 정보를 등록해주세요
             </h1>
             <p className="mt-4 break-keep text-sm leading-7 text-slate-500 md:text-base">
-              서로 다른 분위기의 사진을 3장 이상 등록하면 상대가 프로필을 더 충분히 확인할 수 있습니다.
+              사진은 첫인상뿐 아니라 매칭률에도 영향을 줘요. 얼굴이 잘 보이는 사진 1장, 전신이나 분위기가 보이는 사진 1장,
+              일상·취미가 드러나는 사진을 함께 올리면 상대가 훨씬 편하게 판단할 수 있습니다.
             </p>
           </div>
 
           <div className="mt-10 divide-y divide-slate-100 border-y border-slate-100">
             <div className="grid gap-5 py-8 md:grid-cols-[190px_1fr]">
-              <Label title="프로필 사진 (최소 3장)" sub={"대표사진 포함 최소 3장 · 최대 5장\n권장 4:5 · 1080×1350px\n얼굴이 잘 보이는 최근 사진을 등록해주세요"} />
+              <Label title="프로필 사진 (최소 3장)" sub={"대표사진 포함 최소 3장 · 최대 5장\n권장 4:5 · 1080×1350px\n최근 사진 위주로 등록해주세요"} />
               <PhotoUploadGrid
                 representativePhoto={form.representativePhoto}
                 additionalPhotos={form.additionalPhotos}
@@ -142,12 +160,37 @@ export default function Step2VerificationForm({ form, setForm, errors, onNext })
           </button>
         </section>
 
-        <aside className="space-y-5 md:h-full md:overflow-hidden">
+        <aside className="space-y-5 md:h-full md:overflow-y-auto md:pr-1">
           <div className="md:sticky md:top-0 md:space-y-5">
             <GuideCard
-              title="사진 검토 기준"
+              title="매칭률을 높이는 사진 구성"
               icon={<FiCheckCircle />}
-              items={["서로 다른 분위기의 최근 사진 3장 이상", "얼굴이 잘 보이는 단독 사진", "일상·전신 등 모습을 충분히 알 수 있는 사진", "4:5 세로형 · 선명한 화질 권장"]}
+              items={[
+                "1장 이상은 얼굴이 또렷하게 보이는 단독 사진으로 준비해주세요.",
+                "1장 이상은 전신 또는 체형·분위기를 알 수 있는 사진이면 좋아요.",
+                "남은 사진은 일상, 취미, 여행, 카페 등 자연스러운 장면을 추천해요.",
+                "최근 6~12개월 내 사진 위주가 가장 신뢰도가 높아요.",
+              ]}
+            />
+            <ExampleCard
+              title="이런 사진이 좋아요"
+              tone="good"
+              items={[
+                "밝은 곳에서 얼굴이 잘 보이는 상반신 사진",
+                "혼자 나온 자연스러운 전신 사진",
+                "취미·운동·산책처럼 생활감이 보이는 사진",
+                "보정이 과하지 않고 현재 모습과 비슷한 사진",
+              ]}
+            />
+            <ExampleCard
+              title="이런 사진은 피해주세요"
+              tone="bad"
+              items={[
+                "선글라스·마스크·모자로 얼굴이 가려진 사진만 올리는 경우",
+                "단체사진, 오래된 사진, 해상도가 낮은 캡처 이미지",
+                "과한 필터, 스티커, 전신이 전혀 없는 셀카만 여러 장 올리는 경우",
+                "대표사진이 음식·풍경·반려동물만 있는 경우",
+              ]}
             />
             <GuideCard
               title="인증 자료 안내"

@@ -1,3 +1,4 @@
+import { captureTwoWeeksUtm } from "lib/twoWeeksUtmAttribution.mjs";
 import { useEffect } from "react";
 import { getFunctions, httpsCallable } from "firebase/functions";
 import {
@@ -7,6 +8,7 @@ import {
 
 export default function CampaignAttributionTracker() {
   useEffect(() => {
+    captureTwoWeeksUtm(window.location.search);
     const attribution = captureTwoWeeksAttribution(window.location.search);
     const source = attribution?.lastSource || "";
     const campaign = attribution?.lastCampaign || "";

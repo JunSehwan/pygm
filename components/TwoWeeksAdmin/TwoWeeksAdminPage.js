@@ -1,13 +1,19 @@
+import SafetyReportsTab from "./SafetyReportsTab";
 import React, { useEffect, useMemo, useState } from "react";
 import { onAuthStateChanged } from "firebase/auth";
+import { signInTwoWeeksQa } from "lib/twoWeeksQaSession";
+import { getFunctions, httpsCallable } from "firebase/functions";
 import { doc, getDoc } from "firebase/firestore";
 import { auth, db } from "firebaseConfig";
 import { isAllowedAdminUid } from "utils/firebaseAdmin";
 import AdminHeader from "./AdminHeader";
+import AdminSignIn from "./AdminSignIn";
 import ApplicationsTab from "./ApplicationsTab";
 import FilterBar from "./FilterBar";
+import {ExperienceQueue,ExitAnalysis} from "./ExperienceManagement";
 import MatchingTab from "./MatchingTab";
 import OverviewTab from "./OverviewTab";
+import TodayWorkTab from "./TodayWorkTab";
 import ResultsTab from "./ResultsTab";
 import ReviewTab from "./ReviewTab";
 import RoundManagementTab from "./RoundManagementTab";
@@ -16,9 +22,11 @@ import CafeManagementTab from "./CafeManagementTab";
 import DepositManagementTab from "./DepositManagementTab";
 import MarketingStoriesTab from "./MarketingStoriesTab";
 import MarketingAttributionTab from "./MarketingAttributionTab";
+import RegionDemandTab from "./RegionDemandTab";
 import HomeContentManagementTab from "./HomeContentManagementTab";
 import ReferralRewardsTab from "./ReferralRewardsTab";
 import LoadingSpinner from "../TwoWeeksShared/LoadingSpinner";
+import { TWOWEEKS_TEST_PHONES } from "../TwoWeeksShared/testAuth";
 import { TWOWEEKS_MIN_PROFILE_PHOTOS } from "../TwoWeeksShared/profilePhotoPolicy";
 import {
   formatWon,
@@ -32,7 +40,6 @@ import {
   completeApplicationWithSms,
   completeApplicationsWithSms,
   completeApplicationsWithoutSms,
-  confirmDepositApplications,
   confirmMeetingSchedule,
   createBulkTwoWeeksMatches,
   prepareNextRoundApplication,
@@ -44,6 +51,7 @@ import {
   createDummyApplications,
   createTwoWeeksMatch,
   deleteDummyApplications,
+  resetDedicatedTwoWeeksTestData,
   sendIncompleteApplicationSms,
   sendScheduleReminderSms,
   subscribeTwoWeeksAdminData,
@@ -69,7 +77,8 @@ import {
   getBasic,
   getNoResponseReviewState,
   getRoundId,
-  getSearchText,
+  matchesApplicationSearch,
+  canApproveDedicatedQaApplication,
   hasPenaltyRecord,
   hasMatchingEligibleProfilePhotos,
   isIdentityVerifiedApplication,
@@ -109,23 +118,6 @@ function AdminLoading() {
   );
 }
 
-function AdminAccessDenied({ firebaseUser }) {
-  return (
-    <div className="flex min-h-screen items-center justify-center bg-[#f4f1eb] px-5">
-      <div className="w-full max-w-xl border border-rose-200 bg-white p-6">
-        <h1 className="text-2xl font-black tracking-[-0.04em] text-zinc-950">접근 권한이 없습니다.</h1>
-        <p className="mt-3 break-keep text-sm leading-6 text-zinc-500">
-          adminConfig/access 문서의 allowedUids 또는 superAdmins에 현재 계정 UID를 추가해주세요.
-        </p>
-        <div className="mt-4 bg-zinc-50 p-3 text-xs font-semibold text-zinc-500">
-          현재 UID: {firebaseUser?.uid || "로그인 필요"}
-        </div>
-      </div>
-    </div>
-  );
-}
-
-
 function summarizeMatchSmsResults(results = []) {
   const list = Array.isArray(results) ? results : [results];
   const flat = [];
@@ -147,6 +139,7 @@ export default function TwoWeeksAdminPage() {
   const [isAdmin, setIsAdmin] = useState(null);
   const [adminStreamError, setAdminStreamError] = useState(null);
   const [activeTab, setActiveTab] = useState("overview");
+  const [focusMatchId, setFocusMatchId] = useState("");
 
   const [applications, setApplications] = useState([]);
   const [responses, setResponses] = useState([]);
@@ -166,10 +159,19 @@ export default function TwoWeeksAdminPage() {
   const [busyId, setBusyId] = useState("");
   const [creatingDummy, setCreatingDummy] = useState(false);
   const [deletingDummy, setDeletingDummy] = useState(false);
+  const [resettingTests, setResettingTests] = useState(false);
+  const [testResetPhone, setTestResetPhone] = useState("all");
+  const [startingQaSignup, setStartingQaSignup] = useState(false);
+  const [qaSignupError, setQaSignupError] = useState("");
 
   useEffect(() => {
+    let active = true;
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
+      if (!active) return;
       setFirebaseUser(user || null);
+      // Never retain a previous admin permission while a different account
+      // is being checked (including account switching from the login form).
+      setIsAdmin(user?.uid ? null : false);
 
       if (!user?.uid) {
         setIsAdmin(false);
@@ -182,6 +184,7 @@ export default function TwoWeeksAdminPage() {
         const allowedUids = Array.isArray(accessData.allowedUids) ? accessData.allowedUids : [];
         const superAdmins = Array.isArray(accessData.superAdmins) ? accessData.superAdmins : [];
 
+        if (!active || auth.currentUser?.uid !== user.uid) return;
         setIsAdmin(
           isAllowedAdminUid(user.uid) ||
             allowedUids.includes(user.uid) ||
@@ -189,11 +192,11 @@ export default function TwoWeeksAdminPage() {
         );
       } catch (error) {
         console.error("[TwoWeeksAdmin] access load error:", error);
-        setIsAdmin(isAllowedAdminUid(user.uid));
+        if (active && auth.currentUser?.uid === user.uid) setIsAdmin(isAllowedAdminUid(user.uid));
       }
     });
 
-    return () => unsubscribe();
+    return () => { active = false; unsubscribe(); };
   }, []);
 
   useEffect(() => {
@@ -260,6 +263,68 @@ export default function TwoWeeksAdminPage() {
     }
   };
 
+  const handleResolveMeetingSupport = async (matchId, reportKey) => {
+    if (!matchId || !reportKey || !confirm("이 만남 지원 요청을 확인 처리할까요? 실제 고객 대응을 완료한 뒤 눌러주세요.")) return;
+    setBusyId(`resolveSupport:${matchId}:${reportKey}`);
+    try {
+      const fn = httpsCallable(getFunctions(undefined, "asia-northeast3"), "resolveTwoWeeksMeetingSupport");
+      await fn({matchId, reportKey});
+      alert("지원 요청을 확인 처리했습니다.");
+    } catch(error) {
+      console.error("[TwoWeeksAdmin] support resolve error:",error);
+      alert(error?.message || "지원 요청 처리 중 오류가 발생했습니다.");
+    } finally {setBusyId("");}
+  };
+
+  const handleSetQaMeetingTime = async (match, kstDateTime) => {
+    if (!match?.id || !kstDateTime) return;
+    if (!confirm(`테스트 매칭의 만남 일시를 한국시간 ${kstDateTime.replace("T", " ")}로 변경할까요?\n\n확정된 QA 매칭의 일정만 바뀌며, 알림·도착·후기 처리가 시작된 경우 서버에서 거부합니다.`)) return;
+    setBusyId(`qaMeetingTime:${match.id}`);
+    try {
+      const fn = httpsCallable(getFunctions(undefined, "asia-northeast3"), "setTwoWeeksQaMeetingTime");
+      const result = (await fn({ matchId: match.id, kstDateTime })).data;
+      alert(result?.unchanged ? "이미 같은 일정으로 저장되어 있습니다." : `QA 만남 일시를 ${result?.dateLabel || ""} ${result?.timeLabel || ""}로 변경했습니다. 두 계정 화면을 새로고침해 확인해주세요.`);
+    } catch (error) {
+      console.error("[TwoWeeksAdmin] QA meeting time update failed:", error);
+      alert(error?.message || "QA 일정 변경을 저장하지 못했습니다.");
+    } finally { setBusyId(""); }
+  };
+
+  const handleConfirmMeetingDeposit = async (match, applicationId, due) => {
+    if (!match?.id || !applicationId || !confirm(`은행 입금 내역에서 ${Number(due||0).toLocaleString()}원을 실제로 확인했나요?\n은행 확인 후 승인하면 상대방의 입금 확인 상태에 따라 일정 조율이 시작됩니다.`)) return;
+    setBusyId(`meetingDeposit:${match.id}`);
+    try {
+      const fn=httpsCallable(getFunctions(undefined,"asia-northeast3"),"manageTwoWeeksMeetingDeposit");
+      const result=(await fn({action:"confirm_payment",matchId:match.id,applicationId})).data;
+      alert(result.scheduleOpened?"입금 확인이 완료되어 일정 조율을 시작합니다. 안내 발송 결과는 일정관리에서 확인해주세요.":"입금 확인을 저장했습니다.");
+    } catch(error){alert(error?.message||"보증금 확인 중 오류가 발생했습니다.");}
+    finally{setBusyId("");}
+  };
+  const handleResendFinalMeetingNotice = async (match) => {
+    if (!match?.id || !confirm("만남 확정 문자를 두 회원에게 다시 발송할까요? 이전 문자가 전달됐다면 중복 안내될 수 있습니다.")) return;
+    setBusyId(`meetingFinalNotice:${match.id}`);
+    try {
+      const fn = httpsCallable(getFunctions(undefined, "asia-northeast3"), "manageTwoWeeksMeetingDeposit");
+      const result = (await fn({action:"resend_final",matchId:match.id})).data;
+      alert(`확정 안내 처리 결과: ${(result?.notifications || []).map((entry) => entry.status).join(" / ") || "발송 결과 없음"}`);
+    } catch (error) {
+      alert(error?.message || "확정 안내 재발송에 실패했습니다.");
+    } finally {
+      setBusyId("");
+    }
+  };
+
+  const handleResendMeetingDeposit = async (match) => {
+    if (!match?.id || !confirm("현재 미입금 회원에게 추가 입금 안내 문자를 다시 발송할까요?")) return;
+    setBusyId(`meetingDeposit:${match.id}`);
+    try {
+      const fn=httpsCallable(getFunctions(undefined,"asia-northeast3"),"manageTwoWeeksMeetingDeposit");
+      const result=(await fn({action:"resend_notice",matchId:match.id})).data;
+      alert(`재안내 결과: 발송 ${(result.notices||[]).filter(x=>x.status==="sent").length}건 · 기타 ${(result.notices||[]).filter(x=>x.status!=="sent").length}건`);
+    }catch(error){alert(error?.message||"재안내 요청이 실패했습니다.");}
+    finally{setBusyId("");}
+  };
+
   const handleConfirmSchedule = async (match, place) => {
     if (!match?.id) return;
 
@@ -269,7 +334,7 @@ export default function TwoWeeksAdminPage() {
       return;
     }
 
-    if (!confirm("일정·장소를 확정하고 안내문자를 발송할까요?")) return;
+    if (!confirm("만남 보증금 조건을 충족한 회원의 일정·장소를 최종 확정할까요? 확정 후 두 회원에게 안내가 발송됩니다.")) return;
 
     setBusyId(`confirmSchedule:${match.id}`);
 
@@ -280,6 +345,10 @@ export default function TwoWeeksAdminPage() {
         adminUid: firebaseUser?.uid || "",
       });
 
+      if (result?.awaitingDeposit) {
+        alert("일정이 잠정 합의됐습니다. 은행 입금 확인 후 최종 만남이 확정됩니다.");
+        return;
+      }
       const smsList = [result?.smsResults?.male, result?.smsResults?.female].filter(Boolean);
       const sent = smsList.filter((item) => item.status === "sent").length;
       const failed = smsList.filter((item) => item.status === "failed").length;
@@ -323,11 +392,58 @@ export default function TwoWeeksAdminPage() {
     }
   };
 
+  const handleReviewCancellation = async ({ match, action, amount, reason, memo }) => {
+    if (!match?.id || busyId) return;
+    setBusyId(`cancelReview:${match.id}`);
+    try {
+      const fn = httpsCallable(getFunctions(undefined,"asia-northeast3"),"resolveTwoWeeksCancellationReview");
+      const operationId = `cancelReview_${Date.now()}_${Math.random().toString(36).slice(2,12)}`;
+      const {data} = await fn({matchId:match.id,operationId,action,amount,reason,memo});
+      alert(data?.alreadyProcessed ? "이미 심사 완료된 취소입니다." : `심사를 완료했습니다. 차감 ${formatWon(data?.deductionAmount || 0)}.`);
+    } catch(error) {
+      console.error("[TwoWeeksAdmin] cancellation review error",error);
+      alert(error?.message?.replace(/^FirebaseError:\s*/i,"") || "차감 심사를 완료하지 못했습니다.");
+    } finally { setBusyId(""); }
+  };
+
+  const handleReviewPaidOutcome=async(match,decision)=>{
+    if(!match?.id || busyId) return;
+    const memo=prompt("실제 만남 여부를 판단한 근거를 10자 이상 기록해주세요.","");
+    if(memo===null || memo.trim().length<10){if(memo!==null)alert("판정 근거를 10자 이상 입력해주세요.");return;}
+    if(!confirm(decision==="met" ? "실제 만남을 확인했나요? 미사용 이용료와 면제권이 이번 건에 1회 소진됩니다." :
+      "만남이 성사되지 않았나요? 미사용 이용료는 유지하고 면제 혜택을 복원합니다.")) return;
+    setBusyId(`paidOutcome:${match.id}`);
+    try {
+      const fn=httpsCallable(getFunctions(undefined,"asia-northeast3"),"resolveTwoWeeksMeetingOutcome");
+      await fn({matchId:match.id,decision,memo:memo.trim(),operationId:`paidOutcome_${Date.now()}_${Math.random().toString(36).slice(2,12)}`});
+      alert("만남 처리 결과를 저장했습니다.");
+    }catch(error){alert(error?.message||"만남 결과를 확정하지 못했습니다.");}
+    finally{setBusyId("");}
+  };
+
   const handleResolveNoShow = async ({ match, reporterApplicationId, accusedApplicationId, status }) => {
     if (!match?.id || !reporterApplicationId) return;
 
     const memo = prompt("관리자 처리 메모를 남겨주세요. 고객에게 직접 공개되지는 않습니다.", "");
     if (memo === null) return;
+
+    // New paid-policy cases must be reviewed on the server. Do not invoke the
+    // historical client-side male-only no-show debit for these matches.
+    if (match.pricingPolicySnapshot?.version === "twoweeks_billing_2026_11_v1") {
+      const actualAccused = status === "self_no_show_confirmed" ? reporterApplicationId : accusedApplicationId;
+      if (!actualAccused || memo.trim().length < 3) { alert("판정 대상과 처리 사유를 확인해주세요."); return; }
+      if (!confirm(status === "evidence_requested" ? "추가 확인 상태로 남기시겠습니까?" :
+        "노쇼 판정을 확정할까요? 만남별 보증금 정책과 사용 가능 잔액을 서버에서 다시 확인합니다.")) return;
+      setBusyId(`noShow:${match.id}:${reporterApplicationId}:${status}`);
+      try {
+        const fn=httpsCallable(getFunctions(undefined,"asia-northeast3"),"resolveTwoWeeksNoShowReview");
+        await fn({matchId:match.id,reporterApplicationId,accusedApplicationId:actualAccused,
+          status,memo,operationId:`noshow_${Date.now()}_${Math.random().toString(36).slice(2,12)}`});
+        alert("관리자 판정을 저장했습니다.");
+      } catch(error) { alert(error?.message || "노쇼 판정에 실패했습니다."); }
+      finally { setBusyId(""); }
+      return;
+    }
 
     const penaltyApplicationId = status === "self_no_show_confirmed"
       ? reporterApplicationId
@@ -337,11 +453,11 @@ export default function TwoWeeksAdminPage() {
     const penaltyDepositWaived = isDepositWaived(penaltyApplication?.deposit || {});
     const messageMap = {
       no_show_confirmed: penaltyDepositWaived
-        ? "노쇼로 확정할까요? 예치금 차감은 없고 다음 1회차 매칭 제한이 적용됩니다."
-        : `노쇼로 확정할까요? 대상 회원에게 설정된 예치금 ${formatWon(penaltyDepositAmount)}이 전액 차감되고, 다음 매칭 전 같은 금액의 추가 예치가 필요 상태로 전환됩니다.`,
+        ? "노쇼로 확정할까요? 만남 보증금 차감은 없고 다음 1회차 매칭 제한이 적용됩니다."
+        : `노쇼로 확정할까요? 대상 회원에게 설정된 만남 보증금 ${formatWon(penaltyDepositAmount)}이 전액 차감되고, 다음 매칭 전 같은 금액의 추가 예치가 필요 상태로 전환됩니다.`,
       self_no_show_confirmed: penaltyDepositWaived
-        ? "본인 불참으로 확정할까요? 예치금 차감은 없고 다음 1회차 매칭 제한이 적용됩니다."
-        : `본인 불참으로 확정할까요? 설정된 예치금 ${formatWon(penaltyDepositAmount)}이 전액 차감되고, 다음 매칭 전 같은 금액의 추가 예치가 필요 상태로 전환됩니다.`,
+        ? "본인 불참으로 확정할까요? 만남 보증금 차감은 없고 다음 1회차 매칭 제한이 적용됩니다."
+        : `본인 불참으로 확정할까요? 설정된 만남 보증금 ${formatWon(penaltyDepositAmount)}이 전액 차감되고, 다음 매칭 전 같은 금액의 추가 예치가 필요 상태로 전환됩니다.`,
       evidence_requested: "추가 확인 필요 상태로 표시할까요?",
       no_show_dismissed: "노쇼 아님으로 기각 처리할까요?",
       no_penalty_rematch: "신고자를 불이익 없이 재매칭 가능 상태로 전환할까요?",
@@ -351,7 +467,7 @@ export default function TwoWeeksAdminPage() {
 
     const isConfirmedNoShow = status === "no_show_confirmed" || status === "self_no_show_confirmed";
     const requireDepositAfterNoShow = isConfirmedNoShow && penaltyDepositWaived
-      ? confirm("이 면제회원을 다음 이용부터 예치금 필수회원으로 전환할까요?\n취소하면 면제 상태는 유지하고 계정 제재만 적용합니다.")
+      ? confirm("이 면제회원을 다음 이용부터 만남 보증금 필수회원으로 전환할까요?\n취소하면 면제 상태는 유지하고 계정 제재만 적용합니다.")
       : false;
 
     setBusyId(`noShow:${match.id}:${reporterApplicationId}:${status}`);
@@ -369,8 +485,8 @@ export default function TwoWeeksAdminPage() {
 
       alert(isConfirmedNoShow
         ? penaltyDepositWaived
-          ? `노쇼/불참 제재를 저장했습니다.${requireDepositAfterNoShow ? " 예치금 필수회원으로 전환했습니다." : " 예치금 면제는 유지됩니다."}`
-          : "노쇼/불참 확정 처리와 예치금 차감·추가 예치 안내를 저장했습니다."
+          ? `노쇼/불참 제재를 저장했습니다.${requireDepositAfterNoShow ? " 만남 보증금 필수회원으로 전환했습니다." : " 만남 보증금 면제는 유지됩니다."}`
+          : "노쇼/불참 확정 처리와 만남 보증금 차감·추가 예치 안내를 저장했습니다."
         : "노쇼/불참 검토 상태를 저장했습니다.");
     } catch (error) {
       console.error("[TwoWeeksAdmin] no-show review error:", error);
@@ -409,20 +525,19 @@ export default function TwoWeeksAdminPage() {
 
   const handleSendInitialDepositReminder = async (application) => {
     if (!application?.id) return;
-    const requiredBalance = getDepositRequiredBalance(application?.deposit || {});
-    if (!confirm(`프로필 승인 완료 회원에게 예치금 ${formatWon(requiredBalance)} 입금 재안내 문자를 발송할까요?`)) return;
+    if (!confirm("이 회원에게 현재 매칭의 입금 안내 문자를 다시 발송할까요?")) return;
 
     setBusyId(application.id);
     try {
       const result = await sendInitialDepositReminderSms(application, firebaseUser?.uid || "");
       if (result?.sms?.status === "sent") {
-        alert(`예치금 재안내 문자를 발송했습니다. 누적 발송 ${Number(result?.reminderCount || 0)}회`);
+        alert(`만남 보증금 재안내 문자를 발송했습니다. 누적 발송 ${Number(result?.reminderCount || 0)}회`);
       } else {
         alert(`문자가 발송되지 않았습니다. 상태: ${result?.sms?.reason || result?.sms?.errorMessage || "확인 필요"}`);
       }
     } catch (error) {
       console.error("[TwoWeeksAdmin] initial deposit reminder error:", error);
-      alert(error?.message || "예치금 재안내 중 오류가 발생했습니다.");
+      alert(error?.message || "만남 보증금 재안내 중 오류가 발생했습니다.");
     } finally {
       setBusyId("");
     }
@@ -430,7 +545,7 @@ export default function TwoWeeksAdminPage() {
 
   const handleConfirmDepositTopUp = async (application) => {
     if (!application?.id) return;
-    if (!confirm("추가 예치금 입금을 확인하고 다음 매칭 가능 상태로 전환할까요?")) return;
+    if (!confirm("추가 만남 보증금 입금을 확인하고 다음 매칭 가능 상태로 전환할까요?")) return;
 
     setBusyId(application.id);
     try {
@@ -438,7 +553,7 @@ export default function TwoWeeksAdminPage() {
       alert(`추가 예치 ${Number(result?.requiredAmount || 0).toLocaleString()}원 확인 완료. 다음 매칭 참여 가능 상태로 전환했습니다.`);
     } catch (error) {
       console.error("[TwoWeeksAdmin] top-up confirm error:", error);
-      alert(error?.message || "추가 예치금 확인 중 오류가 발생했습니다.");
+      alert(error?.message || "추가 만남 보증금 확인 중 오류가 발생했습니다.");
     } finally {
       setBusyId("");
     }
@@ -451,16 +566,16 @@ export default function TwoWeeksAdminPage() {
     const amount = Number(request.requestedAmount || application?.deposit?.balance || 0);
     const bankLine = [request.bankName, request.accountNumber, request.accountHolder].filter(Boolean).join(" / ");
 
-    if (!confirm(`실제 계좌 송금을 완료했나요?\n\n반환액: ${amount.toLocaleString()}원\n계좌: ${bankLine || "계좌정보 확인 필요"}\n\n확인 후 예치금 잔액이 0원으로 처리되고 고객에게 완료 문자가 발송됩니다.`)) return;
+    if (!confirm(`실제 계좌 송금을 완료했나요?\n\n반환액: ${amount.toLocaleString()}원\n계좌: ${bankLine || "계좌정보 확인 필요"}\n\n확인 후 만남 보증금 잔액이 0원으로 처리되고 고객에게 완료 문자가 발송됩니다.`)) return;
 
     setBusyId(`depositRefund:${application.id}`);
     try {
       const result = await completeDepositRefund(application);
       const statusText = result?.smsStatus === "sent" ? "고객에게 완료 문자도 발송했습니다." : "완료 문자 발송 상태는 신청자 상세에서 확인해주세요.";
-      alert(`예치금 ${Number(result?.refundAmount || amount).toLocaleString()}원 반환 완료로 처리했습니다. ${statusText}`);
+      alert(`만남 보증금 ${Number(result?.refundAmount || amount).toLocaleString()}원 반환 완료로 처리했습니다. ${statusText}`);
     } catch (error) {
       console.error("[TwoWeeksAdmin] deposit refund complete error:", error);
-      alert(error?.message || "예치금 반환 완료 처리 중 오류가 발생했습니다.");
+      alert(error?.message || "만남 보증금 반환 완료 처리 중 오류가 발생했습니다.");
     } finally {
       setBusyId("");
     }
@@ -509,6 +624,12 @@ export default function TwoWeeksAdminPage() {
     }
   };
 
+  // Keep the open detail dialog synchronized with the latest Firestore stream.
+  // A saved applicant object would otherwise keep showing yesterday's state.
+  const currentSelectedApplication = useMemo(() => selectedApplication?.id
+    ? applications.find((item) => item.id === selectedApplication.id) || null
+    : null, [applications, selectedApplication?.id]);
+
   const filteredApplications = useMemo(() => {
     const lowered = keyword.trim().toLowerCase();
 
@@ -520,12 +641,14 @@ export default function TwoWeeksAdminPage() {
       if (reviewFilter !== "all" && String(item.reviewStatus || "pending") !== reviewFilter) return false;
       if (operationFilter !== "all") {
         const operationState = getNoResponseReviewState(item);
-        if (operationFilter === "no_response_review" && !operationState.isCurrentAdminReview) return false;
+        if (operationFilter === "no_response_review" && (item.testMode || item.isDummy || !operationState.isCurrentAdminReview)) return false;
+        if (operationFilter === "gift_pending" && item.billingBenefits?.giftVoucher?.status !== "pending") return false;
+        if (operationFilter === "fee_refund_pending" && item.billingBenefits?.feeRefundRequest?.status !== "requested") return false;
         if (operationFilter === "other_paused" && (!operationState.isCurrentlyPaused || operationState.isCurrentAdminReview)) return false;
         if (operationFilter === "pool_ready" && !(item.matchingStatus === "not_started" && item.nextRoundStatus === "ready")) return false;
         if (operationFilter === "penalty_history" && (!hasPenaltyRecord(item) || operationState.isCurrentAdminReview)) return false;
       }
-      if (lowered && !getSearchText(item).includes(lowered)) return false;
+      if (!matchesApplicationSearch(item, lowered)) return false;
 
       return true;
     });
@@ -542,7 +665,7 @@ export default function TwoWeeksAdminPage() {
       patch["deposit.participationEligible"] === true;
 
     if (requiresIdentity && !isIdentityVerifiedApplication(targetApplication || {})) {
-      alert("본인인증이 완료되지 않은 회원은 승인 또는 예치금 확인 처리할 수 없습니다.");
+      alert("본인인증이 완료되지 않은 회원은 승인 또는 만남 보증금 확인 처리할 수 없습니다.");
       return false;
     }
 
@@ -569,11 +692,13 @@ export default function TwoWeeksAdminPage() {
         };
       }
 
-      // 최초 예치금 단건 확인도 일괄 확인과 동일한 서비스 경로를 사용해
-      // 잔액·누적 입금액·히스토리·처리자 기록과 매칭대기 전환을 빠짐없이 맞춘다.
-      if (["confirmed", "waived"].includes(auditedPatch["deposit.status"]) && targetApplication) {
-        const amountOverride = auditedPatch["deposit.requiredBalance"] ?? auditedPatch["deposit.balance"] ?? null;
-        await confirmDepositApplications([targetApplication], firebaseUser?.uid || "", amountOverride);
+      // 명시적 면제만 관리자 감사 이력이 남는 기존 서버 경로를 사용합니다.
+      // 실제 은행 입금 확인은 반드시 현재 매칭 ID를 검증하는 일정관리에서 처리합니다.
+      if (auditedPatch["deposit.status"] === "waived" && targetApplication) {
+        const fn = httpsCallable(getFunctions(undefined, "asia-northeast3"), "manageTwoWeeksMemberSanction");
+        await fn({applicationId,action:"waive_deposit",memo:"운영자 만남 보증금 면제 승인"});
+      } else if (auditedPatch["deposit.status"] === "confirmed") {
+        throw new Error("만남 보증금 입금 확인은 일정관리의 해당 만남에서 처리해주세요.");
       } else {
         await updateTwoWeeksApplication(applicationId, auditedPatch);
       }
@@ -593,8 +718,10 @@ export default function TwoWeeksAdminPage() {
     setBusyId(application.id);
 
     try {
-      await approveApplicationWithSms(application, firebaseUser?.uid || "", depositAmount);
-      alert("승인 처리와 문자 발송을 완료했습니다.");
+      const result = await approveApplicationWithSms(application, firebaseUser?.uid || "", depositAmount);
+      alert(result?.sms?.status === "sent"
+        ? "프로필 승인과 문자 발송을 완료했습니다."
+        : result?.sms?.status === "failed" ? "프로필은 승인됐지만 문자 발송에 실패했습니다." : "프로필을 승인했습니다. 발송할 연락처를 확인해주세요.");
     } catch (error) {
       console.error("[TwoWeeksAdmin] approve sms error:", error);
       alert(error?.message || "승인 문자 발송 중 오류가 발생했습니다.");
@@ -604,12 +731,24 @@ export default function TwoWeeksAdminPage() {
   };
 
 
+  const handleApproveQa = async (application) => {
+    if (!application?.id || !canApproveDedicatedQaApplication(application)) return;
+    setBusyId(application.id);
+    try {
+      await approveApplicationsWithoutSms([application], firebaseUser?.uid || "");
+      alert("테스트 프로필을 승인했습니다.");
+    } catch (error) {
+      alert(error?.message || "테스트 프로필 승인 중 오류가 발생했습니다.");
+    } finally {
+      setBusyId("");
+    }
+  };
+
   const handleCompleteWithSms = async (application, depositAmount = null) => {
     if (!application?.id) return;
-    const requiredBalance = depositAmount ?? getDepositRequiredBalance(application?.deposit || {});
-    const confirmationText = requiredBalance === 0
-      ? "예치금 면제와 프로필 검토가 모두 완료된 신청자로 처리하고 신청 완료 문자를 발송할까요?"
-      : `예치금 ${formatWon(requiredBalance)} 입금 확인과 프로필 검토가 모두 완료된 신청자로 처리하고 신청 완료 문자를 발송할까요?`;
+    const confirmationText = application.applicationCompletedSms?.status === "failed"
+      ? "신청 완료 문자를 다시 발송할까요?"
+      : "프로필을 승인하고 신청 완료 문자를 발송할까요?";
     if (!confirm(confirmationText)) return;
 
     setBusyId(application.id);
@@ -622,7 +761,10 @@ export default function TwoWeeksAdminPage() {
         return;
       }
 
-      alert("신청 완료 처리와 문자 발송을 완료했습니다.");
+      alert(result?.sms?.status === "sent"
+        ? "신청 완료 처리와 문자 발송을 완료했습니다."
+        : result?.sms?.status === "failed" ? "신청은 완료됐지만 문자 발송에 실패했습니다. 이 버튼에서 다시 발송할 수 있습니다."
+          : "신청을 완료했습니다. 발송할 연락처를 확인해주세요.");
     } catch (error) {
       console.error("[TwoWeeksAdmin] complete sms error:", error);
       alert(error?.message || "신청 완료 문자 발송 중 오류가 발생했습니다.");
@@ -643,9 +785,14 @@ export default function TwoWeeksAdminPage() {
 
     const lines = [
       withSms
-        ? `${completedCount}명 신청완료 처리와 문자 발송을 완료했습니다.`
+        ? `${completedCount}명 신청완료 처리 · 문자 발송 ${result.completed.filter((item) => item.sms?.status === "sent").length}명`
         : `${completedCount}명 신청완료 처리했습니다.`,
     ];
+
+    if (withSms && completedCount) {
+      const notSent = result.completed.filter((item) => item.sms?.status !== "sent").length;
+      if (notSent) lines.push(`문자 미발송 ${notSent}명`);
+    }
 
     const skippedCount = skipped.length;
     if (skippedCount) {
@@ -701,13 +848,14 @@ export default function TwoWeeksAdminPage() {
 
   const handleBulkApproveWithSms = async (selectedApplications = []) => {
     if (!selectedApplications.length) return;
-    if (!confirm(`${selectedApplications.length}명을 승인하고 예치금 안내 문자를 발송할까요?`)) return;
+    if (!confirm(`${selectedApplications.length}명의 프로필을 승인하고 승인 안내 문자를 발송할까요? 이용료와 보증금은 양쪽 수락 후 일정 조율 전에 안내합니다.`)) return;
 
     setBusyId("bulkApprove");
 
     try {
       const result = await approveApplicationsWithSms(selectedApplications, firebaseUser?.uid || "");
-      alert(`${result.length}명 승인 처리와 문자 발송을 완료했습니다.`);
+      const sentCount = result.filter((item) => item.sms?.status === "sent").length;
+      alert(`${result.length}명 프로필 승인 · 문자 발송 ${sentCount}명 · 미발송 ${result.length - sentCount}명`);
     } catch (error) {
       console.error("[TwoWeeksAdmin] bulk approve sms error:", error);
       alert(error?.message || "일괄 승인 중 오류가 발생했습니다.");
@@ -733,23 +881,6 @@ export default function TwoWeeksAdminPage() {
     }
   };
 
-  const handleBulkConfirmDeposit = async (selectedApplications = []) => {
-    if (!selectedApplications.length) return;
-    if (!confirm(`${selectedApplications.length}명을 입금확인 처리할까요?`)) return;
-
-    setBusyId("bulkDeposit");
-
-    try {
-      const count = await confirmDepositApplications(selectedApplications, firebaseUser?.uid || "");
-      alert(`${count}명 입금확인 처리했습니다.`);
-    } catch (error) {
-      console.error("[TwoWeeksAdmin] bulk deposit error:", error);
-      alert(error?.message || "입금확인 처리 중 오류가 발생했습니다.");
-    } finally {
-      setBusyId("");
-    }
-  };
-
   const handleSendIncompleteSms = async (application, reasonText) => {
     if (!application?.id) return;
 
@@ -770,18 +901,9 @@ export default function TwoWeeksAdminPage() {
     return updateTwoWeeksAdminMatchingMeta(applicationId, payload, firebaseUser?.uid || "");
   };
 
-  const handleCreateMatch = async (male, female, score) => {
+  const handleCreateMatch = async (male, female, score, recommendationNote = "") => {
     const compatibilityConflicts = getAdvisoryMatchingConflicts(score);
     const acknowledgedConflictCodes = compatibilityConflicts.map((item) => item.code).filter(Boolean);
-
-    if (compatibilityConflicts.length) {
-      const conflictLabels = compatibilityConflicts.map((item) => `• ${item.label}`).join("\n");
-      const confirmed = window.confirm(
-        `핵심 조건 충돌이 있습니다.\n\n${conflictLabels}\n\n충돌 내용을 확인했습니다. 그래도 후보 제안을 저장하고 양쪽에 문자를 발송할까요?`
-      );
-
-      if (!confirmed) return;
-    }
 
     setBusyId("match");
 
@@ -790,11 +912,13 @@ export default function TwoWeeksAdminPage() {
         male,
         female,
         acknowledgedConflictCodes,
+        companyConfirmationKey: score?.sameCompany?.requiresConfirmation ? score.sameCompany.confirmationKey : "",
+        recommendationNote,
         adminUid: firebaseUser?.uid || "",
       });
 
       const sms = summarizeMatchSmsResults(result);
-      const conflictNotice = compatibilityConflicts.length ? ` 핵심 조건 충돌 ${compatibilityConflicts.length}건을 확인했습니다.` : "";
+      const conflictNotice = compatibilityConflicts.length ? ` 확인 사항 ${compatibilityConflicts.length}건을 검토했습니다.` : "";
       alert(`후보 제안을 저장했습니다.${conflictNotice} 문자 발송 ${sms.sent}건${sms.failed ? ` / 실패 ${sms.failed}건` : ""}${sms.skipped ? ` / 건너뜀 ${sms.skipped}건` : ""}`);
     } catch (error) {
       console.error("[TwoWeeksAdmin] create match error:", error);
@@ -806,7 +930,7 @@ export default function TwoWeeksAdminPage() {
 
   const handleBulkCreateMatches = async (pairs) => {
     if (!pairs?.length) return;
-    if (!confirm(`${pairs.length}쌍을 고득점 순으로 일괄 매칭할까요?`)) return;
+
 
     setBusyId("bulkMatch");
 
@@ -823,6 +947,140 @@ export default function TwoWeeksAdminPage() {
       alert(error?.message || "일괄 매칭 중 오류가 발생했습니다.");
     } finally {
       setBusyId("");
+    }
+  };
+
+  const qaSignupPhone = TWOWEEKS_TEST_PHONES.includes(testResetPhone) ? testResetPhone : "01000000004";
+
+  const handleFindQaApplication = () => {
+    setKeyword(qaSignupPhone);
+    setRoundFilter("all");
+    setGenderFilter("all");
+    setReviewFilter("all");
+    setOperationFilter("all");
+    setSelectedApplication(null);
+    setActiveTab("applications");
+  };
+
+  // 테스트 가입 버튼은 페이지 이동만 하지 않습니다. 관리자 권한/QA 토큰 발급/전용
+  // 별도 QA Firebase 앱 로그인까지 완료한 뒤 회원가입 화면으로 이동합니다.
+  // 원래 관리자 Firebase 앱의 로그인은 유지하며 테스트 UID에 관리자 권한을 주지 않습니다.
+  const handleStartQaSignup = async () => {
+    if (startingQaSignup) return;
+    const phone = qaSignupPhone;
+    setStartingQaSignup(true);
+    setQaSignupError("");
+    let phase = "관리자 로그인 확인";
+    try {
+      if (typeof auth.authStateReady === "function") await auth.authStateReady();
+      const current = auth.currentUser;
+      if (!current || current.isAnonymous || (!isAllowedAdminUid(current.uid) && !isAdmin)) {
+        throw new Error("현재 Firebase 관리자 로그인이 확인되지 않습니다. 관리자 화면에 다시 로그인해주세요.");
+      }
+      // 관리자 화면의 세션과 실제 Auth 세션이 일치하는지 확인합니다.
+      if (firebaseUser?.uid && firebaseUser.uid !== current.uid) {
+        throw new Error("관리자 로그인 계정이 변경됐습니다. 관리자 화면을 새로고침하고 다시 시도해주세요.");
+      }
+      await current.getIdToken(true);
+      phase = "서버 관리자 권한 확인 및 QA 계정 발급";
+      const fn = httpsCallable(getFunctions(undefined, "asia-northeast3"), "authorizeTwoWeeksAdminTestSignup");
+      const reply = await fn({ phone });
+      const token = String(reply?.data?.customToken || "");
+      if (reply?.data?.ok !== true || reply?.data?.phone !== phone || !token) {
+        throw new Error("테스트 계정 발급 결과가 올바르지 않습니다.");
+      }
+      phase = "테스트 Firebase 계정 로그인";
+      await signInTwoWeeksQa(token, phone);
+      window.location.assign(`/2weeks/register?qa=${encodeURIComponent(phone)}`);
+    } catch (error) {
+      console.error("[TwoWeeksAdmin] QA signup startup failed:", phase, error);
+      const code = String(error?.code || "");
+      const detail = String(error?.message || "알 수 없는 오류").replace(/^FirebaseError:\s*/i, "");
+      setQaSignupError(`${phase} 실패${code ? ` [${code}]` : ""}: ${detail}`);
+      setStartingQaSignup(false);
+    }
+  };
+
+  const handleResetDedicatedTests = async (mode) => {
+    if (resettingTests) return;
+    // An existing, PortOne-verified real member is NOT a fake OTP/QA identity.
+    // Permit only an explicit admin-controlled NEXT ROUND action; never route
+    // this number to the destructive test reset Callable or test signup.
+    if (testResetPhone === "verified_owner") {
+      if (mode !== "matching") {
+        alert("실제 본인인증 계정은 가입정보·만남 보증금·기존 매칭 이력을 초기화할 수 없습니다.");
+        return;
+      }
+      // Identify the administrator's OWN existing verified application without
+      // publishing a private phone number or application ID in client bundles.
+      const ownerApplications = applications.filter((row) =>
+        Boolean(firebaseUser?.uid) && row.uid === firebaseUser.uid &&
+        row.testMode !== true && row.basic?.phoneVerified === true &&
+        row.phoneIdentityVerification?.verified === true &&
+        String(row.phoneIdentityVerification?.provider || "").toUpperCase() === "PORTONE"
+      );
+      if (ownerApplications.length !== 1) {
+        alert("현재 관리자 UID와 연결된 실명인증 신청서를 정확히 한 건 찾지 못했습니다. 신청자 목록과 로그인 계정을 확인해주세요.");
+        return;
+      }
+      const application = ownerApplications[0];
+      if (!application) {
+        alert("본인인증된 기존 신청서를 확인할 수 없습니다. 관리자 신청자 목록을 갱신해주세요.");
+        return;
+      }
+      if (application.matchingStatus === "not_started" && application.nextRoundStatus === "ready" && application.matchingAvailability === "active") {
+        alert("이미 매칭풀에 참여 가능한 상태입니다. 매칭보드에서 후보를 확인해주세요.");
+        return;
+      }
+      if (!confirm("내 실명인증 계정을 다음 소개 대기 상태로 전환할까요? 완료된 과거 매칭·만남 보증금·후기 기록은 보존됩니다.")) return;
+      setResettingTests(true);
+      try {
+        // This application belongs to the authenticated admin's own UID.
+        // Reuse the server-side owner authorization and closed-match checks;
+        // the legacy admin client update did not reconcile completed status.
+        const callable = httpsCallable(getFunctions(undefined, "asia-northeast3"), "setTwoWeeksMatchingAvailability");
+        const result = await callable({ applicationId: application.id, action: "resume" });
+        if (result?.data?.ok !== true || result?.data?.matchingStatus !== "not_started") {
+          throw new Error("매칭풀 복귀 상태가 확인되지 않았습니다. 화면을 갱신해 주세요.");
+        }
+        alert("내 계정을 매칭풀에 복귀시켰습니다. 기존 만남·만남 보증금 기록은 보존됩니다.");
+      } catch (error) {
+        console.error("[TwoWeeksAdmin] verified owner matching resume error:", error);
+        alert(error?.message?.replace(/^FirebaseError:\s*/i, "") || "내 계정 매칭풀 복귀에 실패했습니다.");
+      } finally {
+        setResettingTests(false);
+      }
+      return;
+    }
+    setResettingTests(true);
+    try {
+      const preview = await resetDedicatedTwoWeeksTestData({ mode, execute: false, phone: testResetPhone });
+      const accounts = Array.isArray(preview?.applications) ? preview.applications : [];
+      if (!accounts.length) {
+        const missing = (preview.missingPhones || []).join(", ");
+        const skipped = (preview.skipped || []).map((a) => `${a.phone}: ${a.reason}`).join("\n");
+        alert(`안전하게 초기화할 수 있는 테스트 신청서가 없습니다.\n미검색/미대상 번호: ${missing || "없음"}\n${skipped ? `자동 초기화 제외 기록:\n${skipped}` : ""}\n과거 테스트 기록은 인증/입금/일반회원 연결 여부를 확인해야 합니다.`);
+        return;
+      }
+      const label = mode === "registration" ? "회원가입부터 다시" : "매칭만";
+      const summary = accounts.map((a) => `${a.phone} (${a.gender === "female" ? "여" : "남"})`).join("\n");
+      const legacyNote = (preview.legacyPhones || []).length ? `\n레거시 테스트 후보: ${(preview.legacyPhones || []).join(", ")} (매칭 기록만 초기화 가능)` : "";
+      const preservedOwnerNote = preview.preservedOwnerMatches ? `\n테스트 대상 외 신청자와 연결된 종료 매칭 ${preview.preservedOwnerMatches}건은 삭제하지 않고 이력을 보존합니다.` : "";
+      const replayNote = preview.replayableOwnerPairs ? `\n관리자 본인↔테스트 계정 재매칭 허용 ${preview.replayableOwnerPairs}쌍 (이력 보존)` : "";
+      const skippedNote = (preview.skipped || []).length ? `\n안전조건 미충족으로 제외: ${(preview.skipped || []).map((a) => `${a.phone}: ${a.reason}`).join(" / ")}` : "";
+      const missingNote = (preview.missingPhones || []).length ? `\n초기화 대상에 없음: ${(preview.missingPhones || []).join(", ")}` : "";
+      if (!confirm(`[테스트 신청자 전용 / ${label}]\n\n대상 ${accounts.length}명:\n${summary}\n초기화 매칭 ${preview.matches || 0}건${preservedOwnerNote}${replayNote}${legacyNote}${skippedNote}${missingNote}\n\n${mode === "matching" ? "테스트 신청서의 만남 보증금 원장과 가입정보는 그대로 두고 매칭 기록만 초기화합니다. 일반 회원 연결·환급·차감 기록은 보호합니다." : "만남 보증금 이력이나 일반 회원 연결 기록이 있으면 가입정보 삭제는 차단됩니다."}\n${mode === "registration" ? "신청서와 테스트 사진도 삭제되어 가입부터 다시 해야 합니다." : "프로필과 승인 기록은 유지하고, 다시 매칭 대기로 돌립니다."}\n\n정말 초기화할까요?`)) return;
+      const result = await resetDedicatedTwoWeeksTestData({ mode, execute: true, phone: testResetPhone });
+      if (!result.ok) {
+        alert(result.storageError || "일부 정리가 완료되지 않았습니다. 관리자 로그를 확인해주세요.");
+        return;
+      }
+      alert(`${accounts.length}명 테스트 매칭 상태를 초기화했습니다. 테스트 전용 매칭 ${result.matches || 0}건 정리, 테스트 대상 외 신청자와 연결된 종료 매칭 ${result.preservedOwnerMatches || 0}건 보존.${result.replayableOwnerPairs ? ` 본인↔테스트 계정 ${result.replayableOwnerPairs}쌍 재매칭 가능.` : ""} 화면을 새로고침해주세요.`);
+    } catch (error) {
+      console.error("[TwoWeeksAdmin] test reset failed:", error);
+      alert(error?.message?.replace(/^FirebaseError:\s*/i, "") || "테스트 초기화에 실패했습니다.");
+    } finally {
+      setResettingTests(false);
     }
   };
 
@@ -844,13 +1102,13 @@ export default function TwoWeeksAdminPage() {
   };
 
   const handleSeedDefaultCafes = async () => {
-    if (!confirm("기본 카페 후보를 불러올까요? 이미 등록된 동일 지역/카페명은 건너뜁니다.")) return;
+    if (!confirm("기본 및 신규 카페 후보를 불러올까요? 등록된 동일 지역/카페명은 건너뛰며 신규 카페는 확인 전 비노출됩니다.")) return;
 
     setBusyId("cafe:seed");
 
     try {
       const result = await seedDefaultCafeCandidates(firebaseUser?.uid || "");
-      alert(`기본 카페 후보 ${result?.created || 0}개를 추가했습니다.`);
+      alert(result?.created ? `신규 카페 후보 ${result.created}개를 추가했습니다. 영업 및 좌석 상태 확인 후 노출하세요.` : "기존 후보가 이미 등록돼 있어 신규 추가 0개입니다. 카페 목록의 상태·필터를 확인해주세요.");
     } catch (error) {
       console.error("[TwoWeeksAdmin] seed cafes error:", error);
       alert(error?.message || "기본 카페 후보 추가 중 오류가 발생했습니다.");
@@ -956,8 +1214,27 @@ export default function TwoWeeksAdminPage() {
     }
   };
 
+  const openMatchFromBoard = (tab, matchId = "") => {
+    setFocusMatchId(matchId);
+    setActiveTab(tab);
+  };
+
+  const navigateToTodayTask = (tab, taskKey) => {
+    // Do not inherit filters from a previous admin search. Otherwise the count
+    // and displayed members can disagree even though the data is identical.
+    if (taskKey === "noResponseReview" || taskKey === "giftVoucher" || taskKey === "feeRefund") {
+      setKeyword("");
+      setRoundFilter("all");
+      setGenderFilter("all");
+      setReviewFilter("all");
+      setOperationFilter(taskKey === "giftVoucher" ? "gift_pending" : taskKey === "feeRefund" ? "fee_refund_pending" : "no_response_review");
+      setSelectedApplication(null);
+    }
+    setActiveTab(tab);
+  };
+
   if (isAdmin === null) return <AdminLoading />;
-  if (!isAdmin) return <AdminAccessDenied firebaseUser={firebaseUser} />;
+  if (!isAdmin) return <AdminSignIn firebaseUser={firebaseUser} />;
 
   return (
     <div className="tw-admin min-h-screen bg-[#f4f1eb] text-zinc-950">
@@ -973,7 +1250,7 @@ export default function TwoWeeksAdminPage() {
           </div>
         ) : null}
         <AdminTabErrorBoundary key={activeTab} tab={activeTab}>
-        {activeTab !== "marketingAttribution" ? (
+        {["applications", "review"].includes(activeTab) ? (
           <FilterBar
             keyword={keyword}
             setKeyword={setKeyword}
@@ -989,23 +1266,36 @@ export default function TwoWeeksAdminPage() {
           />
         ) : null}
 
-        {activeTab === "overview" ? (
+        {activeTab === "overview" ? <TodayWorkTab applications={applications} matches={matches} responses={responses} onNavigate={navigateToTodayTask} onOpenMatch={openMatchFromBoard} /> : null}
+
+        {activeTab === "tools" ? (
           <OverviewTab
-            applications={filteredApplications}
+            applications={applications}
             responses={responses}
             matches={matches}
             onCreateDummy={handleCreateDummy}
             onDeleteDummy={handleDeleteDummy}
             creatingDummy={creatingDummy}
             deletingDummy={deletingDummy}
+            resettingTests={resettingTests}
+            onResetDedicatedTests={handleResetDedicatedTests}
+            testResetPhone={testResetPhone}
+            onChangeTestResetPhone={setTestResetPhone}
+            onStartQaSignup={handleStartQaSignup}
+            onFindQaApplication={handleFindQaApplication}
+            qaSignupPhone={qaSignupPhone}
+            firestoreProjectId={db.app.options.projectId}
+            startingQaSignup={startingQaSignup}
+            qaSignupError={qaSignupError}
           />
         ) : null}
 
         {activeTab === "applications" ? (
           <ApplicationsTab
             applications={filteredApplications}
-            selectedApplication={selectedApplication}
+            selectedApplication={currentSelectedApplication}
             setSelectedApplication={setSelectedApplication}
+            onNavigate={setActiveTab}
             onUpdate={handleUpdateApplication}
             onUpdateAdminMatchingMeta={handleUpdateAdminMatchingMeta}
             onApproveWithSms={handleApproveWithSms}
@@ -1017,6 +1307,7 @@ export default function TwoWeeksAdminPage() {
             onCompleteDepositRefund={handleCompleteDepositRefund}
             onManageSanction={handleManageSanction}
             onLoadSanctionHistory={getMemberSanctionHistory}
+            onApproveQa={handleApproveQa}
             onBulkApproveWithSms={handleBulkApproveWithSms}
             onBulkApproveWithoutSms={handleBulkApproveWithoutSms}
             onBulkCompleteWithSms={handleBulkCompleteWithSms}
@@ -1028,8 +1319,9 @@ export default function TwoWeeksAdminPage() {
         {activeTab === "review" ? (
           <ReviewTab
             applications={filteredApplications}
-            selectedApplication={selectedApplication}
+            selectedApplication={currentSelectedApplication}
             setSelectedApplication={setSelectedApplication}
+            onNavigate={setActiveTab}
             onUpdate={handleUpdateApplication}
             onUpdateAdminMatchingMeta={handleUpdateAdminMatchingMeta}
             onApproveWithSms={handleApproveWithSms}
@@ -1041,7 +1333,6 @@ export default function TwoWeeksAdminPage() {
             onCompleteDepositRefund={handleCompleteDepositRefund}
             onManageSanction={handleManageSanction}
             onLoadSanctionHistory={getMemberSanctionHistory}
-            onBulkConfirmDeposit={handleBulkConfirmDeposit}
             onBulkCompleteWithSms={handleBulkCompleteWithSms}
             busyId={busyId}
           />
@@ -1049,35 +1340,58 @@ export default function TwoWeeksAdminPage() {
 
         {activeTab === "matching" ? (
           <MatchingTab
-            applications={filteredApplications}
+            focusMatchId={focusMatchId}
+            applications={applications}
+            responses={responses}
+            declineReasons={declineReasons}
+            onOpenMatch={openMatchFromBoard}
+            rounds={rounds}
+            roundFilter={roundFilter}
+            onRoundFilterChange={setRoundFilter}
             matches={matches}
             onCreateMatch={handleCreateMatch}
             onBulkCreateMatches={handleBulkCreateMatches}
+            onPrepareNextRound={handlePrepareNextRound}
             busyId={busyId}
           />
         ) : null}
 
+        {activeTab==="experienceReview" && <ExperienceQueue applications={applications} matches={matches}/>}
+        {activeTab==="exitAnalysis" && <ExitAnalysis/>}
+        {activeTab === "safetyReports" ? <SafetyReportsTab applications={applications}/> : null}
         {activeTab === "marketingAttribution" ? <MarketingAttributionTab /> : null}
+        {activeTab === "regionDemand" ? <RegionDemandTab /> : null}
         {activeTab === "homeContent" ? <HomeContentManagementTab /> : null}
         {activeTab === "referralRewards" ? <ReferralRewardsTab /> : null}
 
         {activeTab === "schedule" ? (
           <ScheduleTab
+            focusMatchId={focusMatchId}
+            adminUid={firebaseUser?.uid || ""}
             matches={matches}
+            applications={applications}
+            onSetQaMeetingTime={handleSetQaMeetingTime}
             onConfirmSchedule={handleConfirmSchedule}
+            onConfirmDeposit={handleConfirmMeetingDeposit}
+            onResendDeposit={handleResendMeetingDeposit}
+            onResendFinal={handleResendFinalMeetingNotice}
             onSendReminder={handleSendScheduleReminder}
+            onResolveSupport={handleResolveMeetingSupport}
             busyId={busyId}
           />
         ) : null}
 
         {activeTab === "results" ? (
           <ResultsTab
+            focusMatchId={focusMatchId}
             applications={applications}
             responses={responses}
             declineReasons={declineReasons}
             matches={matches}
             onPrepareNextRound={handlePrepareNextRound}
             onResolveNoShow={handleResolveNoShow}
+            onReviewCancellation={handleReviewCancellation}
+            onReviewPaidOutcome={handleReviewPaidOutcome}
             busyId={busyId}
           />
         ) : null}
@@ -1094,6 +1408,7 @@ export default function TwoWeeksAdminPage() {
         {activeTab === "deposit" ? (
           <DepositManagementTab
             applications={applications}
+            matches={matches}
             onSendInitialDepositReminder={handleSendInitialDepositReminder}
             onCompleteDepositRefund={handleCompleteDepositRefund}
             busyId={busyId}

@@ -1,3 +1,4 @@
+import LogoMark from "../TwoWeeksLanding/LogoMark";
 import { useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/router";
@@ -23,24 +24,17 @@ export default function RegisterHeader() {
 
   return (
     <>
-      <header className="fixed left-0 top-0 z-40 w-full border-b border-[#e3e8ef] bg-white/96 text-[#102a43] backdrop-blur">
-        <div className="mx-auto flex h-[64px] w-full max-w-[720px] items-center justify-between px-4 sm:px-5 md:h-[72px] md:px-6">
+      <header className="fixed left-0 top-0 z-40 w-full border-b border-[#deded9] bg-white/95 text-[#191919] backdrop-blur">
+        <div className="mx-auto flex h-[56px] w-full max-w-[720px] items-center justify-between px-4 sm:px-5 md:h-[64px] md:px-6">
           <Link href="/2weeks" className="flex min-w-0 items-center gap-2.5" aria-label="2WEEKS 홈">
-            <img
-              src="/logo/2weeks_logo.png"
-              alt="2WEEKS"
-              className="h-8 w-8 shrink-0 object-contain md:h-9 md:w-9"
-              draggable={false}
-            />
-            <span className="truncate text-sm font-extrabold tracking-[-0.02em] text-[#164f9c] md:text-[15px]">
-              내 소개 준비하기
-            </span>
+            <LogoMark className="h-9 w-9 shrink-0"/>
+            <span className="text-[16px] font-extrabold tracking-tight text-[#191919]">2WEEKS</span>
           </Link>
 
           <button
             type="button"
             onClick={openModal}
-            className="inline-flex h-8 shrink-0 items-center gap-1 rounded-full border border-[#d7e0eb] bg-white px-2.5 text-[11px] font-bold text-[#4d657e] transition hover:border-[#7fa8dc] hover:text-[#164f9c] md:h-9 md:px-3 md:text-xs"
+            className="inline-flex h-8 shrink-0 items-center gap-1 rounded-full border border-[#deded9] bg-transparent px-2.5 text-[11px] font-bold text-[#191919] transition hover:border-[#191919] hover:text-[#191919] md:h-9 md:px-3 md:text-xs"
           >
             신청현황 조회
             <FiChevronRight className="text-[13px]" />

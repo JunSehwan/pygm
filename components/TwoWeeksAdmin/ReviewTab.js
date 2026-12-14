@@ -14,6 +14,7 @@ export default function ReviewTab({
   applications,
   selectedApplication,
   setSelectedApplication,
+  onNavigate,
   onUpdate,
   onUpdateAdminMatchingMeta,
   onApproveWithSms,
@@ -25,21 +26,25 @@ export default function ReviewTab({
   onCompleteDepositRefund,
   onManageSanction,
   onLoadSanctionHistory,
-  onBulkConfirmDeposit,
   onBulkCompleteWithSms,
   busyId,
 }) {
   const [selectedIds, setSelectedIds] = useState([]);
   const [modalOpen, setModalOpen] = useState(false);
 
-  const approvedApplications = applications
+  // Keep derived arrays referentially stable; Firestore snapshots can rerender this tab frequently.
+  const approvedApplications = useMemo(() => (Array.isArray(applications) ? applications : [])
     .filter(isApprovedApplication)
-    .filter((item) => !["refund_requested", "refunded"].includes(String(item?.deposit?.status || "")));
-  const identityPending = approvedApplications.filter(
+    .filter((item) => !["refund_requested", "refunded"].includes(String(item?.deposit?.status || ""))), [applications]);
+  const identityPending = useMemo(() => approvedApplications.filter(
     (item) => !isApplicationCompleted(item) && !isIdentityVerifiedApplication(item)
+  ), [approvedApplications]);
+  const completionEligibleApplications = useMemo(
+    () => approvedApplications.filter(isApplicationCompletionEligible), [approvedApplications]
   );
-  const completionEligibleApplications = approvedApplications.filter(isApplicationCompletionEligible);
-  const completedApplications = approvedApplications.filter(isApplicationCompleted);
+  const completedApplications = useMemo(
+    () => approvedApplications.filter(isApplicationCompleted), [approvedApplications]
+  );
   const completionEligibleIds = useMemo(
     () => completionEligibleApplications.map((item) => item.id),
     [completionEligibleApplications]
@@ -60,7 +65,11 @@ export default function ReviewTab({
   );
 
   useEffect(() => {
-    setSelectedIds((prev) => prev.filter((id) => completionEligibleIds.includes(id)));
+    setSelectedIds((prev) => {
+      const next = prev.filter((id) => completionEligibleIds.includes(id));
+      // A new [] is an update even when nothing changed; returning prev breaks the update loop.
+      return next.length === prev.length ? prev : next;
+    });
   }, [completionEligibleIds]);
 
   const handleSelectRow = (application) => {
@@ -81,11 +90,6 @@ export default function ReviewTab({
     setSelectedIds(checked ? completionEligibleIds : []);
   };
 
-  const handleBulkConfirm = async () => {
-    await onBulkConfirmDeposit(selectedApplications);
-    setSelectedIds([]);
-  };
-
   const handleBulkComplete = async () => {
     await onBulkCompleteWithSms?.(selectedApplications);
     setSelectedIds([]);
@@ -103,7 +107,7 @@ export default function ReviewTab({
 
         <Section
           title="신청 완료 처리"
-          desc="본인인증, 프로필 사진 최소 3장, 운영자 검토가 끝난 신청자만 선택할 수 있습니다. 정책 적용 전에 이미 승인된 1~2장 회원은 예외이며, 신청완료 회원은 다시 문자 발송 대상에 포함되지 않습니다."
+          desc="본인인증, 프로필 사진 최소 3장, 운영자 검토가 끝난 신청자만 선택할 수 있습니다. 정책 적용 전에 이미 승인된 1~2장 회원은 예외이며, 신청완료 회원은 다시 문자 발송 대상에 포함되지 않습니다. 만남 보증금 수납 확인은 일정 잠정 합의 후 일정관리에서 별도로 진행합니다."
           action={
             <div className="flex flex-wrap gap-2">
               <ActionButton
@@ -112,13 +116,6 @@ export default function ReviewTab({
                 tone="good"
               >
                 선택 {selectedApplications.length}명 신청완료+문자
-              </ActionButton>
-              <ActionButton
-                onClick={handleBulkConfirm}
-                disabled={!selectedApplications.length || busyId === "bulkDeposit"}
-                tone="light"
-              >
-                수동 입금확인만
               </ActionButton>
             </div>
           }
@@ -144,6 +141,7 @@ export default function ReviewTab({
         open={modalOpen}
         application={selectedApplication}
         onClose={() => setModalOpen(false)}
+        onNavigate={(tab) => { setModalOpen(false); onNavigate?.(tab); }}
         onUpdate={onUpdate}
         onUpdateAdminMatchingMeta={onUpdateAdminMatchingMeta}
         onApproveWithSms={onApproveWithSms}

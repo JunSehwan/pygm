@@ -2,7 +2,8 @@ const crypto = require("crypto");
 const admin = require("firebase-admin");
 const { onCall, HttpsError } = require("firebase-functions/v2/https");
 const { onDocumentUpdated } = require("firebase-functions/v2/firestore");
-const { assertApplicationOwner } = require("./twoWeeksCallerAuth");
+const { releaseReservationFields } = require("./twoWeeksBillingLifecycle");
+const { assertApplicationOwner, isAdminUid } = require("./twoWeeksCallerAuth");
 const { sendTwoWeeksAdminSms } = require("./twoWeeksAdminSms");
 const {
   formatWon,
@@ -214,12 +215,12 @@ function validateRefundAccount({ application, deposit, bankName, accountNumber, 
 
 async function getMatchesForApplication(db, applicationId) {
   const [maleSnap, femaleSnap] = await Promise.all([
-    db.collection("twoweeksMatches").where("maleApplicationId", "==", applicationId).limit(30).get(),
-    db.collection("twoweeksMatches").where("femaleApplicationId", "==", applicationId).limit(30).get(),
+    db.collection("twoweeksMatches").where("maleApplicationId", "==", applicationId).get(),
+    db.collection("twoweeksMatches").where("femaleApplicationId", "==", applicationId).get(),
   ]);
   const rows = new Map();
   [...maleSnap.docs, ...femaleSnap.docs].forEach((docSnap) => {
-    rows.set(docSnap.id, { id: docSnap.id, ...docSnap.data() });
+    rows.set(docSnap.id, { ...docSnap.data(), id: docSnap.id });
   });
   return [...rows.values()];
 }
@@ -232,7 +233,7 @@ async function findActiveMatch(db, application = {}) {
   if (currentMatchId) {
     const currentSnap = await db.collection("twoweeksMatches").doc(currentMatchId).get();
     if (currentSnap.exists) {
-      const current = { id: currentSnap.id, ...currentSnap.data() };
+      const current = { ...currentSnap.data(), id: currentSnap.id };
       if (getCounterpartId(current, applicationId) && getMatchPhase(current) !== "none") {
         return current;
       }
@@ -273,7 +274,8 @@ function buildWithdrawalPreview(application = {}, activeMatch = null, unresolved
   const requiredBalance = getRequiredBalance(deposit);
   const phase = getMatchPhase(activeMatch || {});
   const cancellationPolicy = phase === "committed_meeting"
-    ? getCancellationPolicy(activeMatch, Date.now(), requiredBalance)
+    ? getCancellationPolicy(activeMatch, Date.now(),
+      activeMatch.pricingPolicySnapshot?.members?.[application.id]?.depositWaived === true ? 0 : requiredBalance)
     : null;
   const deductionAmount = cancellationPolicy
     ? Math.min(balance, Number(cancellationPolicy.amount || 0))
@@ -312,7 +314,9 @@ function buildWithdrawalPreview(application = {}, activeMatch = null, unresolved
           refundableAmount: balance,
         },
     availableModes: phase === "committed_meeting"
-      ? ["after_current_match", "cancel_and_withdraw"]
+      ? cancellationPolicy?.code === "meeting_started"
+        ? ["after_current_match"]
+        : ["after_current_match", "cancel_and_withdraw"]
       : ["immediate"],
   };
 }
@@ -320,7 +324,7 @@ function buildWithdrawalPreview(application = {}, activeMatch = null, unresolved
 async function loadPreview(db, applicationId) {
   const appSnap = await db.collection("twoweeksApplications").doc(applicationId).get();
   if (!appSnap.exists) throw new HttpsError("not-found", "신청 정보를 찾을 수 없습니다.");
-  const application = { id: appSnap.id, ...appSnap.data() };
+  const application = { ...appSnap.data(), id: appSnap.id };
   const [activeMatch, unresolvedReview] = await Promise.all([
     findActiveMatch(db, application),
     hasUnresolvedMeetingIssue(db, applicationId),
@@ -353,6 +357,7 @@ function getCounterpartReadyPatch(
       "currentProposal.counterpartRespondedAtClient": nowClient,
       "currentProposal.endedByCounterpart": true,
       "currentProposal.outcome": "counterpart_declined",
+      "currentProposal.candidatePreview": admin.firestore.FieldValue.delete(),
       lastCounterpartWithdrawal: {
         matchId,
         applicationId,
@@ -414,12 +419,21 @@ function getRedactedApplicationPatch({
       jobCategory: "",
       companyScale: "",
       organizationName: "",
+      schoolName: "",
       representativePhoto: null,
       additionalPhotos: [],
       verificationDocument: null,
       verificationDocumentStoredPrivately: false,
     },
+    communityProfile:deleteField, storyReview:deleteField, dateCourse:deleteField, trustPass:deleteField, experienceHint:deleteField, mannerDecision:deleteField,
+    companyMatching: deleteField,
+    safetyHold: deleteField,
     matchingPreferences: {},
+    profileTraits: deleteField,
+    profilePhotos: deleteField,
+    profileEdit: deleteField,
+    profileReview: deleteField,
+    verificationReview: deleteField,
     phoneIdentityVerification: {
       verified: false,
       phone: "",
@@ -553,6 +567,14 @@ async function revokeDashboardAccess(db, applicationId) {
   await batch.commit();
 }
 
+function getWithdrawnCandidatePreviewDeletes(match) {
+  const patch = { candidatePreviewByApplicationId: admin.firestore.FieldValue.delete() };
+  for (const id of [match.maleApplicationId, match.femaleApplicationId].filter(Boolean)) {
+    patch[`candidatePreviews.${id}`] = admin.firestore.FieldValue.delete();
+  }
+  return patch;
+}
+
 async function anonymizeHistoricalMatches(db, applicationId) {
   const matches = await getMatchesForApplication(db, applicationId);
   for (let index = 0; index < matches.length; index += 400) {
@@ -560,7 +582,7 @@ async function anonymizeHistoricalMatches(db, applicationId) {
     const batch = db.batch();
     chunk.forEach((match) => {
       const patch = {
-        [`candidatePreviews.${applicationId}`]: admin.firestore.FieldValue.delete(),
+        ...getWithdrawnCandidatePreviewDeletes(match),
         [`feedbacks.${applicationId}`]: admin.firestore.FieldValue.delete(),
         [`contactVisibilityByApplicationId.${applicationId}`]: admin.firestore.FieldValue.delete(),
         updatedAt: admin.firestore.FieldValue.serverTimestamp(),
@@ -573,38 +595,46 @@ async function anonymizeHistoricalMatches(db, applicationId) {
         patch.femaleName = "탈퇴회원";
         patch["proposalSms.female.phone"] = admin.firestore.FieldValue.delete();
       }
-      batch.set(db.collection("twoweeksMatches").doc(match.id), patch, { merge: true });
+      batch.update(db.collection("twoweeksMatches").doc(match.id), patch);
     });
     await batch.commit();
   }
 }
 
-async function cleanupPrivateApplicationData(db, applicationId) {
-  const [verificationSnap, claimSnap] = await Promise.all([
-    db
-      .collection("twoweeksIdentityVerifications")
-      .where("applicationId", "==", applicationId)
-      .limit(20)
-      .get()
-      .catch(() => null),
-    db
-      .collection("twoweeksIdentityClaims")
-      .where("applicationId", "==", applicationId)
-      .limit(20)
-      .get()
-      .catch(() => null),
-  ]);
+async function cleanupPrivateApplicationData(db, applicationId, ownerUid = "") {
   const batch = db.batch();
   batch.delete(db.collection("twoweeksApplicationPrivate").doc(applicationId));
-  verificationSnap?.docs?.forEach((docSnap) => batch.delete(docSnap.ref));
-  claimSnap?.docs?.forEach((docSnap) => batch.delete(docSnap.ref));
-  await batch.commit().catch((error) => {
-    console.error("[twoWeeksWithdrawal] private data cleanup failed:", error?.message || error);
-  });
-  try {
-    await admin.storage().bucket().deleteFiles({ prefix: `twoweeksApplications/${applicationId}/` });
-  } catch (error) {
-    console.error("[twoWeeksWithdrawal] storage cleanup failed:", error?.message || error);
+  batch.delete(db.collection("twoweeksApplicationAdminMeta").doc(applicationId));
+  if (ownerUid) batch.delete(db.collection("twoweeksRegistrationDrafts").doc(ownerUid));
+  await batch.commit();
+
+  // Registration can reclaim a stale phone/CI while the old withdrawal is being cleaned up.
+  // Read and delete in a transaction so a claim already linked to a new account survives.
+  for (const collection of ["twoweeksIdentityVerifications", "twoweeksIdentityClaims"]) {
+    const query = db.collection(collection).where("applicationId", "==", applicationId).limit(150);
+    let removed;
+    do {
+      removed = await db.runTransaction(async (tx) => {
+        const matches = await tx.get(query);
+        matches.docs.forEach((doc) => tx.delete(doc.ref));
+        return matches.size;
+      });
+    } while (removed === 150);
+  }
+  for (const collection of ["twoweeksCompanyAudit", "twoweeksSafetyAudit","twoweeksTrustRequests","twoweeksExperienceAudit"]) {
+    for (;;) {
+      const rows = await db.collection(collection).where("applicationId", "==", applicationId).limit(150).get();
+      if (rows.empty) break;
+      const cleanup = db.batch(); rows.docs.forEach(row => cleanup.delete(row.ref)); await cleanup.commit();
+    }
+  }
+  const bucket = admin.storage().bucket();
+  const uploads = await Promise.allSettled([
+    bucket.deleteFiles({ prefix: `twoweeksTrustEvidence/${applicationId}/` }),
+    bucket.deleteFiles({ prefix: `twoweeksApplications/${applicationId}/` }),
+  ]);
+  if (uploads.some((item) => item.status === "rejected")) {
+    throw new Error("탈퇴 회원의 업로드 파일 정리가 완료되지 않았습니다.");
   }
 }
 
@@ -705,6 +735,7 @@ async function scheduleAfterCurrentMatch({
   activeMatch,
   reason,
   account,
+  processedByAdminUid = "",
 }) {
   if (getMatchPhase(activeMatch) !== "committed_meeting") {
     throw new HttpsError(
@@ -720,18 +751,23 @@ async function scheduleAfterCurrentMatch({
   const nowClient = new Date().toISOString();
   const balance = getBalance(application.deposit || {});
 
-  await db.runTransaction(async (tx) => {
+  const scheduled = await db.runTransaction(async (tx) => {
     const [freshSnap, matchSnap] = await Promise.all([tx.get(appRef), tx.get(matchRef)]);
     if (!freshSnap.exists) throw new HttpsError("not-found", "신청 정보를 찾을 수 없습니다.");
-    if (!matchSnap.exists || !isCancellable({ id: matchSnap.id, ...matchSnap.data() })) {
+    if (!matchSnap.exists || !isCancellable({ ...matchSnap.data(), id: matchSnap.id })) {
       throw new HttpsError(
         "aborted",
         "매칭 상태가 변경되었습니다. 화면을 새로고침한 뒤 다시 확인해주세요."
       );
     }
-    const fresh = { id: freshSnap.id, ...freshSnap.data() };
-    if (fresh?.withdrawal?.status === "scheduled_after_match") return;
-    if (safeString(fresh?.currentProposal?.matchId, 120) !== activeMatch.id) {
+    const fresh = { ...freshSnap.data(), id: freshSnap.id };
+    if (fresh.status === "withdrawn" || fresh.withdrawal?.status === "completed") {
+      throw new HttpsError("failed-precondition", "이미 탈퇴 처리된 회원입니다.");
+    }
+    if (fresh?.withdrawal?.status === "scheduled_after_match") return false;
+    if (getCounterpartId(matchSnap.data(), fresh.id) === "" ||
+        safeString(fresh.currentProposal?.matchId, 120) !== activeMatch.id ||
+        (processedByAdminUid && getBalance(fresh.deposit || {}) !== balance)) {
       throw new HttpsError(
         "aborted",
         "매칭 상태가 변경되었습니다. 화면을 새로고침한 뒤 다시 확인해주세요."
@@ -771,7 +807,9 @@ async function scheduleAfterCurrentMatch({
         reasonDetail: reason.detail,
         applicantName: application?.basic?.name || "",
         phone: getPhone(application),
-        requestedByAuthUidHash: hashValue(request.auth.uid),
+        ...(processedByAdminUid
+          ? { processedByAdminUid }
+          : { requestedByAuthUidHash: hashValue(request.auth.uid) }),
         ...(account || {}),
         requestedAt: admin.firestore.FieldValue.serverTimestamp(),
         requestedAtClient: nowClient,
@@ -779,9 +817,10 @@ async function scheduleAfterCurrentMatch({
       },
       { merge: true }
     );
+    return true;
   });
 
-  await Promise.allSettled([
+  if (scheduled) await Promise.allSettled([
     sendLmsDirect({
       to: getPhone(application),
       subject: "투윅스 탈퇴 예약 안내",
@@ -821,6 +860,7 @@ async function processImmediateWithdrawal({
   reason,
   account,
   mode,
+  processedByAdminUid = "",
 }) {
   const db = admin.firestore();
   const appRef = db.collection("twoweeksApplications").doc(application.id);
@@ -862,7 +902,7 @@ async function processImmediateWithdrawal({
     const freshAppSnap = snaps[0];
     const refundPrivateSnap = snaps[1];
     if (!freshAppSnap.exists) throw new HttpsError("not-found", "신청 정보를 찾을 수 없습니다.");
-    const fresh = { id: freshAppSnap.id, ...freshAppSnap.data() };
+    const fresh = { ...freshAppSnap.data(), id: freshAppSnap.id };
 
     if (fresh?.withdrawal?.status === "completed") {
       result = {
@@ -878,10 +918,16 @@ async function processImmediateWithdrawal({
 
     const freshCurrentMatchId = safeString(fresh?.currentProposal?.matchId, 120);
     if (freshCurrentMatchId && freshCurrentMatchId !== activeMatch?.id) {
-      throw new HttpsError(
-        "aborted",
-        "매칭 상태가 변경되었습니다. 화면을 새로고침한 뒤 다시 확인해주세요."
-      );
+      const pointed = await tx.get(db.collection("twoweeksMatches").doc(freshCurrentMatchId));
+      const pointedMatch = pointed.exists ? { ...pointed.data(), id: pointed.id } : null;
+      if (pointedMatch && getCounterpartId(pointedMatch, fresh.id) && getMatchPhase(pointedMatch) !== "none") {
+        throw new HttpsError("aborted", "매칭 상태가 변경되었습니다. 화면을 새로고침한 뒤 다시 확인해주세요.");
+      }
+    }
+    if (processedByAdminUid && request.auth.uid !== "system" &&
+        (getBalance(fresh.deposit || {}) !== getBalance(application.deposit || {}) ||
+          isRefundRequestPending(fresh.deposit) !== isRefundRequestPending(application.deposit))) {
+      throw new HttpsError("aborted", "보증금 상태가 변경되었습니다. 다시 확인해주세요.");
     }
 
     let match = null;
@@ -897,9 +943,10 @@ async function processImmediateWithdrawal({
     if (matchRef) {
       const matchSnap = snaps[2];
       if (!matchSnap.exists) throw new HttpsError("not-found", "진행 중인 매칭을 찾을 수 없습니다.");
-      match = { id: matchSnap.id, ...matchSnap.data() };
+      match = { ...matchSnap.data(), id: matchSnap.id };
       phase = getMatchPhase(match);
-      if (phase === "none") {
+      if (phase === "none" || getCounterpartId(match, fresh.id) !== counterpartId ||
+          (processedByAdminUid && phase !== getMatchPhase(activeMatch))) {
         throw new HttpsError(
           "aborted",
           "매칭 상태가 변경되었습니다. 화면을 새로고침한 뒤 다시 확인해주세요."
@@ -912,28 +959,36 @@ async function processImmediateWithdrawal({
         );
       }
       if (phase === "committed_meeting") {
-        cancellationPolicy = getCancellationPolicy(match, Date.now(), requiredBalance);
+        cancellationPolicy = getCancellationPolicy(match, Date.now(),
+          match.pricingPolicySnapshot?.members?.[application.id]?.depositWaived === true ? 0 : requiredBalance);
+        if (cancellationPolicy.code === "meeting_started") {
+          throw new HttpsError("failed-precondition", "만남 시작 후에는 불참·노쇼 여부를 운영자가 확인해야 하므로 취소 후 즉시 탈퇴할 수 없습니다.");
+        }
         deductionAmount = Math.min(balanceBefore, Number(cancellationPolicy.amount || 0));
         balanceAfter = Math.max(0, balanceBefore - deductionAmount);
-        nextHistory = appendHistory(
-          nextHistory,
-          makeHistoryEntry({
-            id: `withdraw_cancel_${match.id}_${application.id}`,
-            type: "deduction",
-            amount: deductionAmount,
-            balanceAfter,
-            note: `${cancellationPolicy.label} 탈퇴 취소 차감`,
-            matchId: match.id,
-          })
-        );
+        if (deductionAmount > 0) {
+          nextHistory = appendHistory(
+            nextHistory,
+            makeHistoryEntry({
+              id: `withdraw_cancel_${match.id}_${application.id}`,
+              type: "deduction",
+              amount: deductionAmount,
+              balanceAfter,
+              note: `${cancellationPolicy.label} 탈퇴 취소 차감`,
+              matchId: match.id,
+            })
+          );
+        }
         nextDeposit = {
           ...nextDeposit,
           balance: balanceAfter,
           totalDeducted: Number(nextDeposit.totalDeducted || 0) + deductionAmount,
-          lastDeductionAmount: deductionAmount,
-          lastDeductionReason: cancellationPolicy.code,
-          lastDeductedAt: admin.firestore.FieldValue.serverTimestamp(),
-          lastDeductedAtClient: nowClient,
+          ...(deductionAmount > 0 ? {
+            lastDeductionAmount: deductionAmount,
+            lastDeductionReason: cancellationPolicy.code,
+            lastDeductedAt: admin.firestore.FieldValue.serverTimestamp(),
+            lastDeductedAtClient: nowClient,
+          } : {}),
           history: nextHistory,
         };
       }
@@ -984,28 +1039,23 @@ async function processImmediateWithdrawal({
       completedAtClient: nowClient,
     };
 
-    tx.set(
-      appRef,
-      getRedactedApplicationPatch({
-        application: fresh,
-        withdrawal,
-        deposit: nextDeposit,
-        nowClient,
-      }),
-      { merge: true }
-    );
+    tx.update(appRef, getRedactedApplicationPatch({
+      application: fresh,
+      withdrawal,
+      deposit: nextDeposit,
+      nowClient,
+    }));
 
     if (match && counterpartRef) {
       const counterpartSnap = snaps[3];
-      if (!counterpartSnap?.exists) {
-        throw new HttpsError("not-found", "상대방 신청 정보를 찾을 수 없습니다.");
+      const other = counterpartSnap?.exists ? { ...counterpartSnap.data(), id: counterpartSnap.id } : null;
+      if (other && other.status !== "withdrawn" && other.withdrawal?.status !== "completed" &&
+          other.currentProposal?.matchId === match.id) {
+        counterpart = other;
+        const release = releaseReservationFields(counterpart, match.id, admin.firestore.FieldValue);
+        if (Object.keys(release).length) tx.update(counterpartRef, release);
+        tx.update(counterpartRef, getCounterpartReadyPatch(counterpart, match.id, application.id, phase));
       }
-      counterpart = { id: counterpartSnap.id, ...counterpartSnap.data() };
-      tx.set(
-        counterpartRef,
-        getCounterpartReadyPatch(counterpart, match.id, application.id, phase),
-        { merge: true }
-      );
 
       const matchPatch = {
         status: phase === "committed_meeting" ? "cancelled" : "declined",
@@ -1017,7 +1067,7 @@ async function processImmediateWithdrawal({
         ...(phase === "proposal"
           ? {
               declinedByApplicationId: application.id,
-              declinedCounterpartApplicationId: counterpart.id,
+              declinedCounterpartApplicationId: counterpartId,
               declinedAt: admin.firestore.FieldValue.serverTimestamp(),
               declinedAtClient: nowClient,
             }
@@ -1026,20 +1076,20 @@ async function processImmediateWithdrawal({
           status: "completed",
           mode,
           byApplicationId: application.id,
-          counterpartApplicationId: counterpart.id,
+          counterpartApplicationId: counterpartId,
           deductionAmount,
           policyCode: cancellationPolicy?.code || "proposal_decline",
           at: admin.firestore.FieldValue.serverTimestamp(),
           atClient: nowClient,
         },
-        [`candidatePreviews.${application.id}`]: admin.firestore.FieldValue.delete(),
+        ...getWithdrawnCandidatePreviewDeletes(match),
         updatedAt: admin.firestore.FieldValue.serverTimestamp(),
       };
       if (match.maleApplicationId === application.id) matchPatch.maleName = "탈퇴회원";
       if (match.femaleApplicationId === application.id) matchPatch.femaleName = "탈퇴회원";
-      tx.set(matchRef, matchPatch, { merge: true });
+      tx.update(matchRef, matchPatch);
 
-      if (responseRef) {
+      if (responseRef && counterpartSnap?.exists) {
         tx.set(
           responseRef,
           {
@@ -1057,7 +1107,7 @@ async function processImmediateWithdrawal({
       }
     }
 
-    if (balanceAfter > 0 && refundBuild.refundStatus === "requested" && accountForRefund) {
+    if (refundBuild.refundHistoryAdded && accountForRefund) {
       tx.set(
         refundPrivateRef,
         {
@@ -1089,7 +1139,8 @@ async function processImmediateWithdrawal({
         reasonDetail: reason.detail,
         applicantName: fresh?.basic?.name || "",
         phone: getPhone(fresh),
-        ...(request.auth.uid !== "system"
+        ...(processedByAdminUid ? { processedByAdminUid } : {}),
+        ...(request.auth.uid !== "system" && !processedByAdminUid
           ? { requestedByAuthUidHash: hashValue(request.auth.uid) }
           : {}),
         ...(accountForRefund || {}),
@@ -1104,6 +1155,7 @@ async function processImmediateWithdrawal({
       {
         applicationId: application.id,
         previousOwnerUidHash: hashValue(fresh.uid || ""),
+        ...(processedByAdminUid ? { processedByAdminUid } : {}),
         phoneHash: hashValue(getPhone(fresh)),
         phoneLast4: getPhone(fresh).slice(-4),
         reasonCode: reason.code,
@@ -1171,11 +1223,15 @@ async function processImmediateWithdrawal({
 
   if (!result || result.alreadyCompleted) return result || { ok: true };
 
-  await Promise.allSettled([
+  const cleanup = await Promise.allSettled([
     revokeDashboardAccess(db, application.id),
     anonymizeHistoricalMatches(db, application.id),
-    cleanupPrivateApplicationData(db, application.id),
+    cleanupPrivateApplicationData(db, application.id, application.uid),
   ]);
+  const cleanupPending = cleanup.some((item) => item.status === "rejected");
+  await logRef.set({ cleanupPending }, { merge: true }).catch((error) => {
+    console.error("[twoWeeksWithdrawal] cleanup audit failed", error?.code || "unknown");
+  });
   await sendWithdrawalNotifications({
     db,
     applicationId: application.id,
@@ -1183,8 +1239,8 @@ async function processImmediateWithdrawal({
     counterpart,
     matchId: result.matchId,
     refundAccount: refundAccountForNotification,
-  });
-  return result;
+  }).catch((error) => console.error("[twoWeeksWithdrawal] notification audit failed", error?.code || "unknown"));
+  return { ...result, cleanupPending };
 }
 
 const getTwoWeeksWithdrawalPreview = onCall(
@@ -1198,6 +1254,22 @@ const getTwoWeeksWithdrawalPreview = onCall(
     return loaded.preview;
   }
 );
+
+// 탈퇴는 단순 버튼/체크박스 외에 최근 휴대전화 OTP 재인증을 필수로 합니다.
+// 다른 신청서의 OTP 세션이나 예전 로그인 링크는 사용할 수 없습니다.
+async function assertRecentWithdrawalOtp(uid, applicationId, db) {
+  const sessionSnap = await db.collection("twoweeksDashboardSessions").doc(uid).get();
+  const session = sessionSnap.exists ? sessionSnap.data() || {} : {};
+  const verifiedAtMs = Date.parse(String(session.lastVerifiedAtClient || ""));
+  const expiryMs = typeof session.expiresAt?.toMillis === "function"
+    ? session.expiresAt.toMillis() : Number(session.expiresAtMs || 0);
+  if (session.applicationId !== applicationId || session.revoked === true ||
+      session.source !== "otp" || !Number.isFinite(verifiedAtMs) ||
+      verifiedAtMs > Date.now() + 30000 || Date.now() - verifiedAtMs > 5 * 60 * 1000 ||
+      expiryMs <= Date.now()) {
+    throw new HttpsError("failed-precondition", "회원 탈퇴 전 휴대전화 인증번호로 본인 확인을 다시 진행해주세요.");
+  }
+}
 
 const requestTwoWeeksWithdrawal = onCall(
   { region: REGION, timeoutSeconds: 180, memory: "512MiB" },
@@ -1231,6 +1303,8 @@ const requestTwoWeeksWithdrawal = onCall(
       }
       throw authError;
     }
+
+    await assertRecentWithdrawalOtp(String(request.auth.uid), applicationId, db);
 
     const reason = validateReason(request.data?.reasonCode, request.data?.reasonDetail);
     const mode = safeString(request.data?.mode, 40) || "immediate";
@@ -1301,6 +1375,73 @@ const requestTwoWeeksWithdrawal = onCall(
   }
 );
 
+const manageTwoWeeksAdminWithdrawal = onCall(
+  { region: REGION, timeoutSeconds: 180, memory: "512MiB" },
+  async (request) => {
+    const operatorUid = request.auth?.uid;
+    if (!operatorUid) throw new HttpsError("unauthenticated", "관리자 로그인이 필요합니다.");
+    if (!await isAdminUid(operatorUid)) throw new HttpsError("permission-denied", "관리자만 탈퇴를 처리할 수 있습니다.");
+
+    const { applicationId, action } = request.data || {};
+    if (typeof applicationId !== "string" || !/^[^/]{1,120}$/.test(applicationId) ||
+        !["preview", "confirm"].includes(action)) {
+      throw new HttpsError("invalid-argument", "대상 회원과 처리 방식을 확인해주세요.");
+    }
+
+    const loaded = await loadPreview(admin.firestore(), applicationId);
+    const { application, activeMatch, preview } = loaded;
+    if (application.status === "withdrawn" || preview.withdrawalStatus === "completed") {
+      return { ok: true, applicationId, status: "completed", alreadyCompleted: true };
+    }
+
+    const phase = preview.activeMatch?.phase || "none";
+    const mode = phase === "committed_meeting" ? "after_current_match" : "immediate";
+    if (phase === "committed_meeting" && preview.withdrawalStatus === "scheduled_after_match") {
+      return { ok: true, applicationId, status: "scheduled_after_match" };
+    }
+
+    const confirmation = {
+      matchId: preview.activeMatch?.matchId || "",
+      phase,
+      balance: preview.balance,
+      refundAlreadyRequested: preview.refundAlreadyRequested,
+      unresolvedReview: preview.unresolvedReview,
+    };
+    if (action === "preview") return { ...preview, applicationId, mode, confirmation };
+
+    if (request.data.confirmedMemberRequest !== true) {
+      throw new HttpsError("invalid-argument", "회원이 탈퇴를 요청했는지 확인해주세요.");
+    }
+    if (Object.keys(confirmation).some((key) => request.data.confirmation?.[key] !== confirmation[key])) {
+      throw new HttpsError("aborted", "매칭 또는 보증금 상태가 변경되었습니다. 다시 조회한 뒤 확인해주세요.");
+    }
+
+    const account = validateRefundAccount({
+      application,
+      deposit: application.deposit || {},
+      bankName: request.data.bankName,
+      accountNumber: request.data.accountNumber,
+      accountHolder: request.data.accountHolder,
+    });
+    const args = {
+      request, application, activeMatch, account,
+      reason: { code: "admin_member_request", label: "회원 요청 · 관리자 대리 처리", detail: "" },
+      processedByAdminUid: operatorUid,
+    };
+    const result = mode === "after_current_match"
+      ? await scheduleAfterCurrentMatch(args)
+      : await processImmediateWithdrawal({ ...args, mode, unresolvedReview: loaded.unresolvedReview });
+    return {
+      ok: result.ok,
+      applicationId,
+      status: result.status,
+      refundStatus: result.refundStatus || "",
+      refundAmount: result.refundAmount || 0,
+      cleanupPending: result.cleanupPending === true,
+    };
+  }
+);
+
 async function finalizeScheduledWithdrawal(applicationId) {
   const db = admin.firestore();
   const appRef = db.collection("twoweeksApplications").doc(applicationId);
@@ -1308,7 +1449,7 @@ async function finalizeScheduledWithdrawal(applicationId) {
   const [appSnap, privateSnap] = await Promise.all([appRef.get(), privateRef.get()]);
   if (!appSnap.exists || !privateSnap.exists) return null;
 
-  const application = { id: appSnap.id, ...appSnap.data() };
+  const application = { ...appSnap.data(), id: appSnap.id };
   if (application?.withdrawal?.status !== "scheduled_after_match") return null;
   if (application?.currentProposal?.matchId) return null;
   if (["admin_review", "evidence_requested"].includes(String(application?.nextRoundStatus || ""))) {
@@ -1342,6 +1483,7 @@ async function finalizeScheduledWithdrawal(applicationId) {
     reason,
     account,
     mode: "after_current_match",
+    processedByAdminUid: privateData.processedByAdminUid || "",
   });
 }
 
@@ -1353,7 +1495,7 @@ async function activateReviewedWithdrawalRefund(applicationId) {
   const appSnap = await appRef.get();
   if (!appSnap.exists) return null;
 
-  const application = { id: appSnap.id, ...appSnap.data() };
+  const application = { ...appSnap.data(), id: appSnap.id };
   if (
     application?.withdrawal?.status !== "completed" ||
     application?.withdrawal?.refundStatus !== "pending_admin_review"
@@ -1369,7 +1511,7 @@ async function activateReviewedWithdrawalRefund(applicationId) {
       tx.get(withdrawalPrivateRef),
     ]);
     if (!freshSnap.exists || !privateSnap.exists) return;
-    const fresh = { id: freshSnap.id, ...freshSnap.data() };
+    const fresh = { ...freshSnap.data(), id: freshSnap.id };
     const privateData = privateSnap.data() || {};
     if (
       fresh?.withdrawal?.status !== "completed" ||
@@ -1381,7 +1523,7 @@ async function activateReviewedWithdrawalRefund(applicationId) {
     const balance = getBalance(fresh.deposit || {});
     const nowClient = new Date().toISOString();
     if (balance <= 0) {
-      tx.set(
+      tx.update(
         appRef,
         {
           status: "withdrawn",
@@ -1395,8 +1537,7 @@ async function activateReviewedWithdrawalRefund(applicationId) {
           "deposit.balance": 0,
           "deposit.participationEligible": false,
           updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-        },
-        { merge: true }
+        }
       );
       result = { refundAmount: 0, phone: privateData.phone || "", applicantName: privateData.applicantName || "" };
       return;
@@ -1423,7 +1564,7 @@ async function activateReviewedWithdrawalRefund(applicationId) {
       note: "운영자 검토 완료 후 탈퇴 예치금 반환 요청",
     });
 
-    tx.set(
+    tx.update(
       appRef,
       {
         status: "withdrawn",
@@ -1451,8 +1592,7 @@ async function activateReviewedWithdrawalRefund(applicationId) {
         },
         "deposit.history": appendHistory(fresh?.deposit?.history, historyEntry),
         updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-      },
-      { merge: true }
+      }
     );
     tx.set(
       refundPrivateRef,
@@ -1611,5 +1751,6 @@ module.exports = {
   buildWithdrawalPreview,
   finalizeScheduledTwoWeeksWithdrawal,
   getTwoWeeksWithdrawalPreview,
+  manageTwoWeeksAdminWithdrawal,
   requestTwoWeeksWithdrawal,
 };

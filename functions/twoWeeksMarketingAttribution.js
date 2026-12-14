@@ -41,6 +41,14 @@ function clean(value = "", maxLength = 120) {
   return String(value || "").trim().replace(/\s+/g, " ").slice(0, maxLength);
 }
 
+function sanitizeUtmAttribution(input = {}) {
+  const allowed = ["source", "medium", "campaign", "content", "term"];
+  const sanitize = values => Object.fromEntries(allowed.flatMap(key =>
+    typeof values?.[key] === "string" && values[key].trim()
+      ? [[key, clean(values[key], 160).replace(/[<>]/g, "")]] : []));
+  return { first: sanitize(input?.first), last: sanitize(input?.last) };
+}
+
 function normalizeSource(value = "") {
   return clean(value, 40).toLowerCase().replace(/[^a-z0-9_-]/g, "");
 }
@@ -187,6 +195,8 @@ async function resolveApplicationMarketingData(incoming = {}, ownerUid = "") {
   }
   return {
     marketingAttribution: {
+      // Self-reported UTM remains separate from validated campaign/referral benefits.
+      utm: sanitizeUtmAttribution(input.utm),
       firstSource: canonicalFirst?.source || (referral.source === "invite_link" && referral.status === "verified" ? "referral" : "direct"),
       firstCampaign: canonicalFirst?.code || "",
       firstLandingAtClient: canonicalFirst ? clean(input.firstLandingAtClient, 80) : "",
@@ -497,9 +507,11 @@ module.exports = {
   setTwoWeeksReferralResolution,
   getTwoWeeksMarketingDashboard,
   resolveApplicationMarketingData,
+  sanitizeUtmAttribution,
   __test: {
     normalizeSource,
     normalizeCampaignCode,
+    sanitizeUtmAttribution,
     meetingCompleted,
   },
 };

@@ -1,68 +1,30 @@
+import { useRef } from "react";
+import ExitSurvey from "../TwoWeeksShared/ExitSurvey";
+import useProposalTotal from "./useProposalTotal";
 import NavBar from "./NavBar";
-import HeroSection from "./HeroSection";
-import QuickProcessSection from "./QuickProcessSection";
 import ActivityTicker from "./ActivityTicker";
-import EmotionSection from "./EmotionSection";
-import CompareSection from "./CompareSection";
-import SafetySection from "./SafetySection";
-import ProfileExamplesSection from "./ProfileExamplesSection";
-import PricingSection from "./PricingSection";
-import DetailedJourneySection from "./DetailedJourneySection";
-import ProductPreviewSection from "./ProductPreviewSection";
+import MarketingStoriesSection from "./MarketingStoriesSection";
+import LandingStyles from "./LandingStyles";
 import FooterSection from "./FooterSection";
-import RecruitmentDock from "./RecruitmentDock";
+import RegionSurvey from "./RegionSurvey";
 import CampaignAttributionTracker from "./CampaignAttributionTracker";
+import { ConversionHero, BenefitRail, CoffeeJourney, OfflineMeetingSection, ProfilePrivacySection, ComparisonSection, FounderSection, ConversionFAQ, FinalApply } from "./ConversionLanding";
+import MatchingCountSection from "./MatchingCountSection";
+import RecruitmentDock from "./RecruitmentDock";
+import { EDITORIAL_THEME } from "../TwoWeeksShared/editorialTheme";
+import useLandingReveal from "./useLandingReveal";
+import styles from "./ConversionLanding.module.css";
+import useLandingReviews from "./useLandingReviews";
+import { ReadingProgress } from "./ScrollEffects";
 
 export default function TwoWeeksLanding() {
-  return (
-    <div className="min-h-screen bg-white text-slate-950">
-      <CampaignAttributionTracker />
-      <style jsx global>{`
-        html {
-          scroll-behavior: smooth;
-          scroll-padding-top: 88px;
-        }
-
-        body {
-          background: #ffffff;
-        }
-
-        html,
-        body,
-        div#__next {
-          overflow-x: clip !important;
-        }
-
-        @supports not (overflow: clip) {
-          div#__next {
-            overflow-x: visible !important;
-          }
-        }
-
-        @media (prefers-reduced-motion: reduce) {
-          html {
-            scroll-behavior: auto;
-          }
-        }
-      `}</style>
-
-      <NavBar />
-
-      <main>
-        <HeroSection />
-        <QuickProcessSection />
-        <EmotionSection />
-        <CompareSection />
-        <SafetySection />
-        <ProfileExamplesSection />
-        <ActivityTicker />
-        <PricingSection />
-        <DetailedJourneySection />
-        <ProductPreviewSection />
-        <FooterSection />
-      </main>
-
-      <RecruitmentDock />
-    </div>
-  );
+  const rootRef = useRef(null);
+  const total=useProposalTotal();
+  const reviews = useLandingReviews();
+  useLandingReveal(rootRef);
+  return <div ref={rootRef} className={`tw-landing ${styles.root}`} style={EDITORIAL_THEME}>
+    <LandingStyles/><CampaignAttributionTracker/><NavBar/><ReadingProgress/>
+    <main id="tw-main"><ConversionHero/><MatchingCountSection total={total}/><BenefitRail/><CoffeeJourney/><ProfilePrivacySection/><OfflineMeetingSection/><ActivityTicker/><MarketingStoriesSection reviews={reviews}/><ComparisonSection/><ConversionFAQ/><FounderSection/><FinalApply/><details className={styles.survey}><summary>다른 지역에서 만나고 싶으신가요?</summary><RegionSurvey/></details></main>
+    <FooterSection compact/><RecruitmentDock total={total}/><ExitSurvey surface="landing"/>
+  </div>;
 }

@@ -47,6 +47,8 @@ export function resolveIntroJourney({
   const matchId = String(match.id || bestMatch?.matchId || "");
   const currentMatchId = String(application.currentProposal?.matchId || "");
   const current = Boolean(matchId && currentMatchId === matchId && bestMatch?.candidate);
+  const latestCompletedMatch = Boolean(matchId && matchId === String(application.lastCompletedMatchId || "") &&
+    String(match.status || "") === "completed" && (!currentMatchId || currentMatchId === matchId));
   const lifecycle = getProposalLifecycleState({ application, bestMatch: current ? bestMatch : null, responseStatus: current ? responseStatus : "" });
   const matchStatus = String(match.status || "");
   const schedule = match.schedule || bestMatch?.schedule || {};
@@ -62,10 +64,31 @@ export function resolveIntroJourney({
 
   if (["withdrawn", "cancelled", "rejected"].includes(application.status) || review === "rejected")
     return state("inactive", "현재 신청 상태를 확인해주세요.", "MY에서 자세한 내용을 확인할 수 있어요.", { target: "status" });
+  if (feedbackReady)
+    return state("feedback", "만남 후, 당신의 선택은?", "만남 결과와 다음 만남 의사를 알려주세요.", { step: 5, target: "feedback", cta: "만남 결과 남기기", actionable: true });
+  // Current meeting results take priority over mirrored next-round states.
+  // Only show this after the viewer actually submitted, for the latest completed
+  // match, and never over a newer current proposal.
+  const ownReceipt = match.feedbackSubmissions?.[application.id] || {};
+  const lastFeedback = application.lastFeedback || {};
+  const ownFeedbackSubmitted = Boolean(ownReceipt.submitted || ownReceipt.submittedAtClient ||
+    match.feedbacks?.[application.id] ||
+    (lastFeedback.matchId === matchId && lastFeedback.status === "completed"));
+  const feedbackStatus = String(match.feedbackStatus || "");
+  const pendingResult = feedbackStatus === "partial" ||
+    (ownFeedbackSubmitted && ["waiting", "requested"].includes(feedbackStatus) &&
+      Number(match.feedbackSummary?.submittedCount || 0) < 2);
+  if (latestCompletedMatch && ownFeedbackSubmitted && pendingResult)
+    return state("result_waiting", "상대방의 선택을 기다리고 있어요", "내 선택은 제출됐어요. 결과가 확인되면 여기서 알려드릴게요.",
+      { step: 5, target: "result", cta: "진행 상황 보기", actionable: true });
+  // A just-completed meeting should show its contact-sharing outcome even if
+  // the matching scheduler has already paused this member after mutual interest.
+  // Once a newer current proposal exists, never surface this older result here.
+  if (latestCompletedMatch &&
+      ["partial", "completed", "issue_reported", "timeout_processed", "reviewed"].includes(String(match.feedbackStatus || "")))
+    return state("result", "이번 만남의 결과를 확인해보세요.", "서로의 선택이 확인되면 연락처 공개 결과도 여기서 볼 수 있어요.", { step: 5, target: "result", cta: "만남 결과 보기", actionable: true });
   if (matching === "paused" || application.nextRoundStatus === "user_paused")
     return state("paused", "소개를 잠시 쉬고 있어요.", "MY에서 언제든 매칭을 다시 시작할 수 있어요.", { target: "profile" });
-  if (feedbackReady)
-    return state("feedback", "오늘 만남은 어떠셨나요?", "만남 이야기를 들려주세요.", { step: 5, target: "feedback", cta: "피드백 남기기", actionable: true });
   // Previous completed match is not an active candidate or upcoming appointment.
   if (!current) {
     if (matchId && matchId === currentMatchId && ENDED.has(matchStatus))
@@ -82,6 +105,12 @@ export function resolveIntroJourney({
   }
   if (lifecycle.terminal || ENDED.has(matchStatus))
     return state("ended", "이번 소개는 마무리되었어요.", "다음 소개가 준비되면 안내드릴게요.", { target: "result" });
+  if (current && scheduleStatus === "deposit_pending") {
+    const entry = match.paymentGate?.members?.[application.id] || {};
+    return state("deposit_pending", match.paymentGate?.phase === "before_schedule" ? "만남 보증금 확인 중이에요." : "일정은 정해졌어요. 보증금 확인 중이에요.",
+      entry.amountDue > 0 ? "입금 안내를 확인하고 운영자에게 알려주세요." : "상대방의 보증금 확인 후 일정조율이 열려요.",
+      {step:3,target:"schedule",cta:"입금 현황 확인",actionable:true});
+  }
   if (meetingConfirmed) {
     const arrivals = match.meetingArrival || {};
     const ownArrival = arrivals[application.id]?.status === "arrived";
@@ -89,7 +118,7 @@ export function resolveIntroJourney({
     const counterpartArrival = arrivals[counterpartId]?.status === "arrived";
     if (isMeetingDay && withinTwoHours && !counterpartArrival && !ownArrival) return state("meeting_soon", "곧 만나는 시간이에요.", "시간과 장소를 다시 확인해주세요.", { step: 4, target: "schedule", cta: "약속 확인하기", actionable: true, startMs });
     if (isMeetingDay)
-      return state("meeting_day", counterpartArrival ? "상대방이 도착했어요." : "오늘은 만나는 날이에요!", "약속 장소와 도착 상태를 확인해주세요.", { step: 4, target: "schedule", cta: ownArrival ? "약속 자세히 보기" : "도착 확인하기", actionable: true, startMs });
+      return state("meeting_day", counterpartArrival ? "상대방이 도착했어요." : "오늘은 만나는 날이에요!", "만남 장소에 도착했다면 현장사진을 등록해 상대에게 알려주세요.", { step: 4, target: "schedule", cta: ownArrival ? "약속 자세히 보기" : "현장 도착 알리러 가기", actionable: true, startMs });
     if (dateTomorrow) return state("meeting_tomorrow", "내일 만나는 날이에요!", "만날 시간과 장소를 확인해봐요.", { step: 4, target: "schedule", cta: "약속 다시 보기", actionable: true, startMs });
     return state("confirmed", "만날 준비가 됐어요 ☕", "확정된 약속을 확인해보세요.", { step: 4, target: "schedule", cta: "약속 자세히 보기", actionable: true, startMs });
   }
@@ -103,15 +132,19 @@ export function resolveIntroJourney({
     return state("schedule_wait", scheduleStatus === "place_pending" ? "장소를 확인하고 있어요." : "상대방의 일정 선택을 기다리고 있어요.", "선택한 내용은 아래에서 확인할 수 있어요.", { step: 3, target: "schedule", dueAt: scheduleDueAt });
   }
   if (lifecycle.bothAccepted) return state("mutual", "두 분 모두 만나보고 싶어해요! 🎉", "이제 약속을 준비할 차례예요.", { step: 2, target: "schedule" });
-  if (lifecycle.waitingForCounterpart || responseStatus === "accepted")
-    return state("accepted", "상대방의 답변을 기다리고 있어요.", "마음이 전달됐어요. 답변이 오면 안내드릴게요.", { step: 1, target: "candidate", dueAt: proposalDueAt });
   if (proposalExpired || (toMillis(proposalDueAt) > 0 && toMillis(proposalDueAt) <= nowMs))
-    return state("expired", "이번 소개의 응답 시간이 지났어요.", "다음 안내를 기다려주세요.", { target: "candidate" });
+    return state("expired", "이번 소개의 응답 시간이 지났어요.", "결과가 정리되면 알려드릴게요.", { target: "candidate" });
+  if (match.proposalDecisionPolicy === "independent_until_both_or_deadline_v1" &&
+      matchStatus === "proposed" && (lifecycle.viewerResponse === "declined" || responseStatus === "declined"))
+    return state("accepted", "선택을 저장했어요.", "상대방의 선택이 끝나면 결과를 안내드릴게요.", { step: 1, target: "candidate", dueAt: proposalDueAt });
+  if (lifecycle.waitingForCounterpart || responseStatus === "accepted")
+    return state("accepted", "상대방의 답변을 기다리고 있어요.", "선택을 저장했어요. 답변이 오면 안내드릴게요.", { step: 1, target: "candidate", dueAt: proposalDueAt });
+
   if (lifecycle.viewerResponse === "declined" || responseStatus === "declined")
     return state("ended", "이번 소개는 마무리되었어요.", "다음 소개가 준비되면 안내드릴게요.");
   if (lifecycle.counterpartDeclined)
     return state("ended", "이번 소개는 마무리되었어요.", "다음 소개가 준비되면 안내드릴게요.");
-  return state("candidate", "새로운 소개가 도착했어요.", "이번 소개를 확인하고 답을 알려주세요.", { step: 1, target: "candidate", cta: "이번 소개 확인하기", actionable: true, dueAt: proposalDueAt });
+  return state("candidate", "새로운 소개가 도착했어요.😍", "이번 소개를 확인하고 답을 알려주세요.", { step: 1, target: "candidate", cta: "이번 소개 확인하기", actionable: true, dueAt: proposalDueAt });
 }
 
 export function summaryPastMatch(match = {}, viewerId = "") {

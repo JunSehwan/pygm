@@ -1,4 +1,4 @@
-const DEFAULT_DEPOSIT_AMOUNT = 30000;
+const DEFAULT_DEPOSIT_AMOUNT = 20000;
 
 function isDepositWaived(deposit = {}) {
   return deposit?.policy === "waived" || deposit?.status === "waived" || deposit?.waived === true;
@@ -14,7 +14,6 @@ function getRequiredBalance(deposit = {}) {
 }
 
 function getBalance(deposit = {}) {
-  if (isDepositWaived(deposit)) return 0;
   const explicit = Number(deposit?.balance);
   if (Number.isFinite(explicit) && explicit >= 0) return Math.round(explicit);
   return deposit?.status === "confirmed" ? getRequiredBalance(deposit) : 0;

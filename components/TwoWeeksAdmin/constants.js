@@ -1,5 +1,8 @@
 export const TABS = [
-  { id: "overview", label: "대시보드" },
+  {id:"experienceReview",label:"프로필·인증 심사"},
+  {id:"exitAnalysis",label:"가입 이탈 분석"},
+  { id:"safetyReports",label:" 신고 관리" },
+  { id: "overview", label: "오늘 할 일" },
   { id: "applications", label: "신청자" },
   { id: "review", label: "신청완료" },
   { id: "matching", label: "매칭보드" },
@@ -7,11 +10,13 @@ export const TABS = [
   { id: "results", label: "결과관리" },
   { id: "marketingStories", label: "후기/성공사례" },
   { id: "marketingAttribution", label: "마케팅 유입" },
+  { id: "regionDemand", label: "지역 수요" },
   { id: "homeContent", label: "HOME 콘텐츠" },
   { id: "referralRewards", label: "추천 보상" },
   { id: "deposit", label: "예치금관리" },
   { id: "rounds", label: "회차관리" },
   { id: "cafes", label: "카페관리" },
+  { id: "tools", label: "테스트·정합성 점검" },
 ];
 
 export const STATUS_LABELS = {

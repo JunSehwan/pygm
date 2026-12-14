@@ -3,6 +3,7 @@ const admin = require("firebase-admin");
 const axios = require("axios");
 const CryptoJS = require("crypto-js");
 const { assertApplicationOwner } = require("./twoWeeksCallerAuth");
+const { buildDeclineReentryPatch } = require("./twoWeeksDeclineReentry");
 const { notifyTwoWeeksAdminLifecycle } = require("./twoWeeksAdminLifecycleNotification");
 
 if (!admin.apps.length) {
@@ -79,8 +80,7 @@ function buildMessage(application = {}) {
     "[투윅스] 이번 제안 결과 안내",
     "",
     `${getDisplayName(application)}님, 이번 제안은 아쉽게 연결되지 않았습니다.`,
-    "한 번의 선택이 회원님의 매력이나 가치를 뜻하는 것은 아닙니다.",
-    "투윅스가 더 잘 맞는 다음 만남을 신중하게 준비하겠습니다.",
+    "다음 소개가 준비되면 다시 안내드리겠습니다.",
     "",
     "신청현황 확인:",
     getDashboardUrl(application, "candidate"),
@@ -141,13 +141,13 @@ async function getApplication(db, applicationId = "") {
   return { id: snap.id, ...snap.data() };
 }
 
-async function getResponse(db, viewerApplicationId = "", candidateApplicationId = "") {
+async function getResponse(db, viewerApplicationId = "", candidateApplicationId = "", matchId = "") {
   if (!viewerApplicationId || !candidateApplicationId) return null;
   const snap = await db
     .collection("twoweeksProposalResponses")
     .doc(`${viewerApplicationId}_${candidateApplicationId}`)
     .get();
-  if (!snap.exists) return null;
+  if (!snap.exists || !matchId || snap.data()?.matchId !== matchId) return null;
   return { id: snap.id, ...snap.data() };
 }
 
@@ -287,9 +287,13 @@ const notifyTwoWeeksProposalDeclined = onCall(
     const counterpartApplicationId =
       declinedByApplicationId === maleApplicationId ? femaleApplicationId : maleApplicationId;
     const [declineResponse, counterpartResponse] = await Promise.all([
-      getResponse(db, declinedByApplicationId, counterpartApplicationId),
-      getResponse(db, counterpartApplicationId, declinedByApplicationId),
+      getResponse(db, declinedByApplicationId, counterpartApplicationId, matchId),
+      getResponse(db, counterpartApplicationId, declinedByApplicationId, matchId),
     ]);
+
+    if (match.proposalDecisionPolicy === "independent_until_both_or_deadline_v1") {
+      return {status: match.status === "proposed" ? "awaiting_other_response" : "handled_by_finalization", sent: false};
+    }
 
     if (declineResponse?.response !== "declined") {
       throw new HttpsError("failed-precondition", "거절 응답이 확인되지 않습니다.");
@@ -316,9 +320,21 @@ const notifyTwoWeeksProposalDeclined = onCall(
 
     const declinerRef = db.collection("twoweeksApplications").doc(declinedByApplicationId);
     const counterpartRef = db.collection("twoweeksApplications").doc(counterpartApplicationId);
-    const stateBatch = db.batch();
+    await db.runTransaction(async (tx) => {
+      const [latestMatchSnap, declinerSnap, counterpartSnap] = await Promise.all([
+        tx.get(matchRef), tx.get(declinerRef), tx.get(counterpartRef),
+      ]);
+      if (!latestMatchSnap.exists || !declinerSnap.exists || !counterpartSnap.exists ||
+          latestMatchSnap.data()?.status !== "declined") {
+        throw new HttpsError("failed-precondition", "종료된 소개 기록을 확인할 수 없습니다.");
+      }
+      // The participant may already have received a NEW proposal after the
+      // first response ended this one. Preserve the old decline reason and SMS,
+      // but never update the person's new currentProposal or availability.
+      const declinerStillOnMatch = declinerSnap.data()?.currentProposal?.matchId === matchId;
+      const counterpartStillOnMatch = counterpartSnap.data()?.currentProposal?.matchId === matchId;
 
-    stateBatch.set(
+    tx.set(
       reasonRef,
       {
         matchId,
@@ -338,7 +354,7 @@ const notifyTwoWeeksProposalDeclined = onCall(
       },
       { merge: true }
     );
-    stateBatch.set(
+    tx.set(
       matchRef,
       {
         status: "declined",
@@ -363,8 +379,8 @@ const notifyTwoWeeksProposalDeclined = onCall(
       },
       { merge: true }
     );
-    stateBatch.update(declinerRef, {
-      matchingStatus: "declined",
+    if (declinerStillOnMatch) tx.update(declinerRef, {
+      ...buildDeclineReentryPatch(declinerSnap.data() || {}),
       "currentProposal.candidateApplicationId": counterpartApplicationId,
       "currentProposal.matchId": matchId,
       "currentProposal.status": "declined",
@@ -379,8 +395,8 @@ const notifyTwoWeeksProposalDeclined = onCall(
       "currentProposal.outcome": bothDeclined ? "both_declined" : "self_declined",
       updatedAt: admin.firestore.FieldValue.serverTimestamp(),
     });
-    stateBatch.update(counterpartRef, {
-      matchingStatus: "declined",
+    if (counterpartStillOnMatch) tx.update(counterpartRef, {
+      ...buildDeclineReentryPatch(counterpartSnap.data() || {}),
       "currentProposal.candidateApplicationId": declinedByApplicationId,
       "currentProposal.matchId": matchId,
       "currentProposal.status": "declined",
@@ -394,7 +410,7 @@ const notifyTwoWeeksProposalDeclined = onCall(
     });
 
     // 응답·매칭·양쪽 신청서가 서로 다른 상태로 남지 않도록 먼저 원자적으로 확정한다.
-    await stateBatch.commit();
+    });
 
     await notifyTwoWeeksAdminLifecycle({
       matchId,
@@ -460,4 +476,30 @@ const notifyTwoWeeksProposalDeclined = onCall(
   }
 );
 
-module.exports = { notifyTwoWeeksProposalDeclined };
+// The match sync trigger invokes this only after both independent responses
+// have finalized a declined proposal. It is safe under repeated event delivery.
+async function notifyFinalizedIndependentDecline(db, matchId) {
+  const matchRef = db.collection("twoweeksMatches").doc(matchId);
+  const snap = await matchRef.get();
+  if (!snap.exists) return {status:"missing"};
+  const match = snap.data() || {};
+  if (match.proposalDecisionPolicy !== "independent_until_both_or_deadline_v1" ||
+      match.status !== "declined" || !match.proposalDecisionFinalizedAtClient) return {status:"not_final"};
+  const ids = [match.maleApplicationId,match.femaleApplicationId].filter(Boolean);
+  if (ids.length !== 2) return {status:"invalid"};
+  const results = {};
+  for (const id of ids) {
+    const application = await getApplication(db,id);
+    if (!application) continue;
+    if (application.testMode === true || application.isDummy === true || /^0100000000[1-9]$/.test(getPhone(application))) {
+      results[id] = {status:"skipped",reason:"QA"};
+      continue;
+    }
+    try { results[id] = await sendOnce({db,matchId,application}); }
+    catch (error) { results[id] = {status:"failed",errorMessage:error?.message || String(error)}; }
+  }
+  await matchRef.set({declineNotification:{status:"finalized",results,updatedAtClient:new Date().toISOString()}}, {merge:true});
+  return {status:"processed",results};
+}
+
+module.exports = { notifyTwoWeeksProposalDeclined, notifyFinalizedIndependentDecline };

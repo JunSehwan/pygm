@@ -22,7 +22,7 @@ export const GOOGLE_ANAL =
   process.env.NEXT_PUBLIC_GOOGLE_ANAL ||
   process.env.NEXT_PUBLIC_GA_TRACKING_ID;
 
-const _app = ({ Component, pageProps, ...rest }) => {
+const App = ({ Component, pageProps, ...rest }) => {
   const router = useRouter();
   const { store } = wrapper.useWrappedStore(rest);
   const nowLoading = useLoading();
@@ -117,9 +117,9 @@ const _app = ({ Component, pageProps, ...rest }) => {
   );
 };
 
-_app.propTypes = {
+App.propTypes = {
   Component: PropTypes.elementType,
   store: PropTypes.object,
 };
 
-export default _app;
+export default App;

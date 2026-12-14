@@ -2,6 +2,7 @@
 import { initializeApp, getApp, getApps } from "firebase/app";
 import { getAnalytics } from "firebase/analytics";
 import {
+  connectFirestoreEmulator,
   getFirestore,
   doc,
   setDoc,
@@ -10,7 +11,6 @@ import {
   updateDoc,
   getDoc,
   FieldValue,
-  DocumentData,
   DocumentReference,
   deleteField,
   getCountFromServer,
@@ -20,6 +20,7 @@ import {
   deleteDoc, startAfter, increment, limitToLast, onSnapshot
 } from "firebase/firestore";
 import {
+  connectAuthEmulator,
   getAuth,
   onAuthStateChanged,
   signOut,
@@ -34,7 +35,7 @@ import {
   EmailAuthProvider,
   signInAnonymously,
 } from "firebase/auth";
-import { getStorage } from "firebase/storage";
+import { connectStorageEmulator, getStorage } from "firebase/storage";
 import dayjs from "dayjs";
 
 
@@ -52,7 +53,7 @@ const firebaseConfig = {
   appId: process.env.NEXT_PUBLIC_FIREBASE_APPID,
   measurementId: process.env.NEXT_PUBLIC_FIREBASE_MEASUREMENTID
 };
-import { httpsCallable, getFunctions } from 'firebase/functions';
+import { httpsCallable, getFunctions, connectFunctionsEmulator } from 'firebase/functions';
 import { runTransaction } from "firebase/firestore";
 
 // const cors = require("cors");
@@ -67,6 +68,18 @@ const auth = getAuth(app);
 const storage = getStorage(app);
 
 const functions = getFunctions(app, "asia-northeast3");
+
+// 개발용 격리 DB. 일반 localhost 개발 및 운영 서비스는 기존 Firebase 연결을 유지합니다.
+// 에뮬레이터를 사용하지 않을 때 테스트 전화번호를 임의로 허용하지 않습니다.
+if (typeof window !== "undefined" && process.env.NODE_ENV === "development" &&
+    process.env.NEXT_PUBLIC_TWOWEEKS_USE_EMULATORS === "true") {
+  const emulatorHost = "127.0.0.1";
+  connectAuthEmulator(auth, `http://${emulatorHost}:9099`, { disableWarnings: true });
+  connectFirestoreEmulator(db, emulatorHost, 8080);
+  connectFunctionsEmulator(functions, emulatorHost, 5001);
+  connectStorageEmulator(storage, emulatorHost, 9199);
+}
+
 
 export const currentUser = auth.currentUser;
 

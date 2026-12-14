@@ -26,14 +26,22 @@ service cloud.firestore {
     }
 
     function twoweeksProtectedApplicationFieldsUnchanged() {
-      return request.resource.data.get('uid', '') == resource.data.get('uid', '') &&
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(['communityProfile','trustPass','storyReview','dateCourse','experienceHint','mannerDecision']) &&
+        request.resource.data.get('profileTraits', {}) == resource.data.get('profileTraits', {}) &&
+        request.resource.data.get('companyMatching', {}) == resource.data.get('companyMatching', {}) &&
+        request.resource.data.get('safetyHold', {}) == resource.data.get('safetyHold', {}) &&
+        request.resource.data.get('uid', '') == resource.data.get('uid', '') &&
         request.resource.data.get('roundId', '') == resource.data.get('roundId', '') &&
+        request.resource.data.get('createdAt', null) == resource.data.get('createdAt', null) &&
+        request.resource.data.get('submittedAt', null) == resource.data.get('submittedAt', null) &&
+        request.resource.data.get('lastCompletedMatchId', '') == resource.data.get('lastCompletedMatchId', '') &&
         request.resource.data.get('status', '') == resource.data.get('status', '') &&
         request.resource.data.get('reviewStatus', '') == resource.data.get('reviewStatus', '') &&
         request.resource.data.get('matchingStatus', '') == resource.data.get('matchingStatus', '') &&
         request.resource.data.get('matchingAvailability', '') == resource.data.get('matchingAvailability', '') &&
         request.resource.data.get('matchingPauseReason', '') == resource.data.get('matchingPauseReason', '') &&
         request.resource.data.get('nextRoundStatus', '') == resource.data.get('nextRoundStatus', '') &&
+        request.resource.data.get('qaReplayAllowedCounterpartIds', []) == resource.data.get('qaReplayAllowedCounterpartIds', []) &&
         request.resource.data.get('currentProposal', {}) == resource.data.get('currentProposal', {}) &&
         request.resource.data.get('scheduleStatus', '') == resource.data.get('scheduleStatus', '') &&
         request.resource.data.get('schedule', {}) == resource.data.get('schedule', {}) &&
@@ -43,6 +51,11 @@ service cloud.firestore {
         request.resource.data.get('sanctionSummary', {}) == resource.data.get('sanctionSummary', {}) &&
         request.resource.data.get('withdrawal', {}) == resource.data.get('withdrawal', {}) &&
         request.resource.data.get('deposit', {}) == resource.data.get('deposit', {}) &&
+        // Fee credits, waiver grants, and external payments are server-owned.
+        request.resource.data.get('billingBenefits', {}) == resource.data.get('billingBenefits', {}) &&
+        request.resource.data.get('billingEnrollment', {}) == resource.data.get('billingEnrollment', {}) &&
+        // Consent evidence is server-owned; clients cannot self-promote an optional consent.
+        request.resource.data.get('consents', {}) == resource.data.get('consents', {}) &&
         request.resource.data.get('phoneIdentityVerification', {}) == resource.data.get('phoneIdentityVerification', {}) &&
         request.resource.data.get('basic', {}) == resource.data.get('basic', {}) &&
         request.resource.data.get('identity', {}) == resource.data.get('identity', {}) &&
@@ -85,7 +98,27 @@ service cloud.firestore {
     }
 
     function isTwoWeeksTestPhone(phone) {
-      return phone in ['01000000001', '01000000002', '01000000003'];
+      return phone in ['01000000001', '01000000002', '01000000003', '01000000004', '01000000005', '01000000006', '01000000007', '01000000008', '01000000009'];
+    }
+
+    function enteringTwoWeeksApproval() {
+      return (resource.data.get('reviewStatus','') != 'approved' && request.resource.data.get('reviewStatus','') == 'approved') ||
+             (resource.data.get('status','') != 'approved' && request.resource.data.get('status','') == 'approved');
+    }
+
+    function validTwoWeeksApprovalTransition() {
+      let data = request.resource.data;
+      let basic = resource.data.get('basic', {});
+      let proof = resource.data.get('phoneIdentityVerification', {});
+      let phone = basic.get('phoneNormalized', basic.get('phone', '')).replace('[^0-9]', '').replace('^820?10', '010');
+      let verifiedPhone = proof.get('phone', '').replace('[^0-9]', '').replace('^820?10','010');
+      let qa = isTwoWeeksTestPhone(phone) && (verifiedPhone == '' || verifiedPhone == phone) && proof.get('provider','') in ['', 'TEST_OTP'] &&
+        (resource.data.get('testMode', false) || proof.get('provider','') == 'TEST_OTP' || resource.data.get('uid','') == 'twqa_' + phone || resource.data.get('applicantAuthProvider','').matches('(?i).*test.*')) &&
+        (proof.get('ci','') == null || proof.get('ci','').matches('(|TEST_.*)')) && (proof.get('di','') == null || proof.get('di','').matches('(|TEST_.*)'));
+      let previous = [resource.data.get('status',''),resource.data.get('reviewStatus','')];
+      let photos = data.get('identity', {});
+      return ((qa || (phone != '' && !isTwoWeeksTestPhone(phone) && proof.get('provider','') != 'TEST_OTP' && proof.get('verified',false) == true && basic.get('phoneVerified',false) == true && basic.get('phoneVerificationSkipped',false) != true && verifiedPhone == phone)) &&
+        photos.get('representativePhoto',null) != null && photos.get('additionalPhotos',[]) is list && (photos.get('additionalPhotos',[]).size() >= 2 || ('approved' in previous && !('rejected' in previous))));
     }
 
     function validTwoWeeksIdentityAtCreate() {
@@ -95,7 +128,11 @@ service cloud.firestore {
       let phone = basic.get('phoneNormalized', '');
       let isTestIdentity =
         request.resource.data.get('testMode', false) == true &&
-        isTwoWeeksTestPhone(phone);
+        isTwoWeeksTestPhone(phone) &&
+        request.auth != null &&
+        request.auth.token.get('twoweeksQa', false) == true &&
+        request.auth.token.get('twoweeksQaPhone', '') == phone &&
+        request.auth.uid == 'twqa_' + phone;
 
       return basic.get('phoneVerified', false) == true &&
         basic.get('phoneVerificationSkipped', true) == false &&
@@ -146,6 +183,20 @@ service cloud.firestore {
         ownsTwoWeeksApplication(responseData.get('candidateApplicationId', ''));
     }
 
+    function canReadTwoWeeksProposalResponse(responseData) {
+      let viewerId = responseData.get('viewerApplicationId', '');
+      let counterpartId = responseData.get('candidateApplicationId', '');
+      let matchId = responseData.get('matchId', '');
+      let matchPath = /databases/$(database)/documents/twoweeksMatches/$(matchId);
+      return ownsTwoWeeksApplication(viewerId) || (
+        ownsTwoWeeksApplication(counterpartId) && (
+          matchId == '' || !exists(matchPath) ||
+          get(matchPath).data.get('proposalDecisionPolicy', '') != 'independent_until_both_or_deadline_v1' ||
+          get(matchPath).data.get('status', '') != 'proposed'
+        )
+      );
+    }
+
     function validTwoWeeksResponseOwnerWrite() {
       let viewerApplicationId = request.resource.data.get('viewerApplicationId', '');
       let viewerPath = /databases/$(database)/documents/twoweeksApplications/$(viewerApplicationId);
@@ -178,34 +229,30 @@ service cloud.firestore {
         );
     }
 
+    function twoweeksOwnParticipantMapOnly(field) {
+      let maleId = resource.data.get('maleApplicationId', '');
+      let femaleId = resource.data.get('femaleApplicationId', '');
+      let next = request.resource.data.get(field, {});
+      let previous = resource.data.get(field, {});
+      return next == previous || (
+        next is map && previous is map &&
+        next.diff(previous).affectedKeys().hasOnly([maleId, femaleId]) &&
+        (!next.diff(previous).affectedKeys().hasAny([maleId]) || ownsTwoWeeksApplication(maleId)) &&
+        (!next.diff(previous).affectedKeys().hasAny([femaleId]) || ownsTwoWeeksApplication(femaleId))
+      );
+    }
+
     function twoweeksMatchParticipantUpdateOnlyAllowedFields() {
+      // 일정·확정 상태는 서버 Callable에서만 변경합니다. 참석/도착/메모는 본인 행만 씁니다.
       return request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-        'status',
-        'scheduleStatus',
-        'schedule',
-        'photoRevealStatus',
-        'mutualAcceptedAt',
-        'mutualAcceptedAtClient',
-        'declinedByApplicationId',
-        'declinedCounterpartApplicationId',
-        'declinedAt',
-        'declinedAtClient',
-        'decline',
-        'finalMeeting',
-        'meetingReadySms',
-        'meetingReadySmsUpdatedAt',
-        'meetingAttendance',
-        'attendanceStatus',
-        'meetingAttendanceSms',
-        'finalAttendanceGuideSms',
-        'meetingArrival',
-        'arrivalStatus',
-        'meetingProofs',
-        'noShowEvidenceStatus',
-        'preMeetingNotes',
-        'preMeetingNoteSms',
-        'updatedAt'
-      ]);
+        'meetingReadySms', 'meetingReadySmsUpdatedAt',
+        'meetingAttendance', 'attendanceStatus', 'meetingAttendanceSms', 'finalAttendanceGuideSms',
+        'meetingArrival', 'arrivalStatus', 'meetingProofs', 'noShowEvidenceStatus',
+        'preMeetingNotes', 'preMeetingNoteSms', 'updatedAt'
+      ]) && twoweeksOwnParticipantMapOnly('meetingAttendance') &&
+        twoweeksOwnParticipantMapOnly('meetingArrival') &&
+        twoweeksOwnParticipantMapOnly('meetingProofs') &&
+        twoweeksOwnParticipantMapOnly('preMeetingNotes');
     }
 
     function preservesTwoWeeksTerminalMatchState() {
@@ -387,15 +434,9 @@ service cloud.firestore {
           hasValidTwoWeeksDashboardSession(applicationId)
         )
       );
-      allow create: if isAdmin() || (
-        signedIn() &&
-        request.resource.data.get('uid', '') == request.auth.uid &&
-        validInitialTwoWeeksDeposit() &&
-        validTwoWeeksRequiredConsentsAtCreate() &&
-        validTwoWeeksIdentityAtCreate() &&
-        validTwoWeeksProfilePhotosAtWrite()
-      );
-      allow update: if isAdmin() || (
+      // 가입은 서버 Callable에서 신원·중복·초기 상태를 함께 검증합니다.
+      allow create: if isAdmin() && !request.resource.data.keys().hasAny(['trustPass','storyReview','dateCourse','mannerDecision']);
+      allow update: if (isAdmin() && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['communityProfile','trustPass','storyReview','dateCourse','experienceHint','mannerDecision']) && (!enteringTwoWeeksApproval() || validTwoWeeksApprovalTransition())) || (
         signedIn() &&
         request.resource.data.get('uid', '') == resource.data.get('uid', '') &&
         (
@@ -518,24 +559,11 @@ service cloud.firestore {
     }
 
     match /twoweeksProposalResponses/{responseId} {
-      allow read: if isAdmin() || (signedIn() && isTwoWeeksResponseParticipant(resource.data));
-      allow create: if isAdmin() || (
-        signedIn() &&
-        validTwoWeeksResponseOwnerWrite() &&
-        validTwoWeeksResponseMatchBinding(responseId)
-      );
-      allow update: if isAdmin() || (
-        signedIn() &&
-        isTwoWeeksResponseParticipant(resource.data) &&
-        ownsTwoWeeksApplication(resource.data.get('viewerApplicationId', '')) &&
-        request.resource.data.get('viewerApplicationId', '') == resource.data.get('viewerApplicationId', '') &&
-        request.resource.data.get('candidateApplicationId', '') == resource.data.get('candidateApplicationId', '') &&
-        request.resource.data.get('matchId', '') == resource.data.get('matchId', '') &&
-        request.resource.data.get('response', '') == resource.data.get('response', '') &&
-        request.resource.data.get('status', '') == resource.data.get('status', '') &&
-        validTwoWeeksResponseOwnerWrite() &&
-        validTwoWeeksResponseMatchBinding(responseId)
-      );
+      // The author can see their own response; the other member can read it
+      // only after finalization under the independent-decision policy.
+      allow read: if isAdmin() || (signedIn() && canReadTwoWeeksProposalResponse(resource.data));
+      // 제안 응답은 신청서와 매칭 상태를 함께 갱신하는 서버 트랜잭션만 사용합니다.
+      allow create, update: if isAdmin();
       allow delete: if isAdmin();
     }
 
@@ -577,13 +605,38 @@ service cloud.firestore {
     // 관리자 검토 후 익명 처리된 마케팅용 문서만 누구나 읽을 수 있다.
     // 실명·회사명·연락처·matchId/applicationId는 이 컬렉션에 저장하지 않는다.
     match /twoweeksPublicReviews/{reviewId} {
-      allow read: if true;
+      allow read: if isAdmin() || resource.data.get('privacyPolicyVersion', '') == 'private_org_v1';
       allow write: if false;
     }
 
     match /twoweeksPublicSuccessStories/{storyId} {
-      allow read: if true;
+      allow read: if isAdmin() || resource.data.get('privacyPolicyVersion', '') == 'private_org_v1';
       allow write: if false;
+    }
+
+    // 이용료 면제·외부 결제 이력은 서버가 원자적으로 기록한다.
+    match /twoweeksBillingAdminOperations/{operationId} {
+      allow read: if isAdmin();
+      allow create, update, delete: if false;
+    }
+    match /twoweeksExternalPaidOrders/{orderHash} {
+      allow read: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // 신규 금전정책 설정·상품권 지급 기록은 관리자 조회만, 쓰기는 서버로 한정.
+    match /twoweeksPublicConfig/recruitment { allow get: if true; allow list, write: if false; }
+    match /twoweeksSettings/{settingId} {
+      allow read: if isAdmin();
+      allow create, update, delete: if false;
+    }
+    match /twoweeksGiftVoucherCampaigns/{campaignId} {
+      allow read: if isAdmin();
+      allow create, update, delete: if false;
+    }
+    match /twoweeksGiftVoucherClaims/{applicationId} {
+      allow read: if isAdmin();
+      allow create, update, delete: if false;
     }
 
     // 알림 중복 방지용 서버 내부 잠금 문서.
@@ -598,18 +651,25 @@ service cloud.firestore {
     // 매칭 문서는 관리자 또는 실제 두 참여자만 읽을 수 있다.
     // 고객 업데이트는 현재 UI가 사용하는 진행 필드로만 한정하고, 피드백/연락처/운영판정은 서버만 변경한다.
     match /twoweeksMatches/{matchId} {
-      allow read: if isAdmin() || (signedIn() && isTwoWeeksMatchParticipant(resource.data));
-      allow create, delete: if isAdmin();
-      allow update: if isAdmin() || (
+      allow read: if isAdmin() || (signedIn() && resource.data.get('privacyPolicyVersion', '') == 'private_org_v1' && isTwoWeeksMatchParticipant(resource.data));
+      allow create: if false;
+      allow delete: if isAdmin();
+      allow update: if (isAdmin() &&
+        !request.resource.data.diff(resource.data).affectedKeys().hasAny(['proposalDispatch']) &&
+        request.resource.data.get('billingPolicyVersion', '') == resource.data.get('billingPolicyVersion', '') &&
+        request.resource.data.get('pricingPolicySnapshot', {}) == resource.data.get('pricingPolicySnapshot', {}) &&
+        request.resource.data.get('maleApplicationId', '') == resource.data.get('maleApplicationId', '') &&
+        request.resource.data.get('femaleApplicationId', '') == resource.data.get('femaleApplicationId', '') &&
+        request.resource.data.get('candidatePreviews', {}) == resource.data.get('candidatePreviews', {}) &&
+        request.resource.data.get('operatorRecommendationNote', '') == resource.data.get('operatorRecommendationNote', '')
+      ) || (
         signedIn() &&
         isTwoWeeksMatchParticipant(resource.data) &&
         request.resource.data.get('maleApplicationId', '') == resource.data.get('maleApplicationId', '') &&
         request.resource.data.get('femaleApplicationId', '') == resource.data.get('femaleApplicationId', '') &&
         request.resource.data.get('roundId', '') == resource.data.get('roundId', '') &&
         preservesTwoWeeksTerminalMatchState() &&
-        twoweeksMatchParticipantUpdateOnlyAllowedFields() &&
-        validTwoWeeksScheduleTimeChoices() &&
-        validTwoWeeksSchedulePlaceChoices()
+        twoweeksMatchParticipantUpdateOnlyAllowedFields()
       );
     }
 
@@ -619,6 +679,14 @@ service cloud.firestore {
       allow create, update, delete: if false;
     }
 
+    // Private safety content is accessed only through audited administrator callables.
+    match /twoweeksSafetyReports/{id} { allow read, write: if false; }
+    match /twoweeksSafetyAudit/{id} { allow read, write: if false; }
+    match /twoweeksRegistrationDrafts/{uid} { allow read, write: if false; }
+    match /twoweeksCompanies/{id} { allow read: if isAdmin(); allow write: if false; }
+    match /twoweeksCompanyAliases/{id} { allow read: if isAdmin(); allow write: if false; }
+    match /twoweeksCompanyAudit/{id} { allow read: if isAdmin(); allow write: if false; }
+    match /twoweeksSafeMatchOperations/{id} { allow read, write: if false; }
     // 기존 서비스에서 사용 중인 나머지 컬렉션은 종전 로그인 기반 접근을 유지한다.
     // 신규 민감 컬렉션은 이 목록에 넣지 않고 별도 규칙을 작성한다.
     match /{collectionId}/{document=**} {

@@ -1,8 +1,11 @@
+import { existingRegistrationReason } from "./registrationIdentityPolicy.mjs";
+import { prepareRegistrationImage } from "./registrationUploadPolicy.mjs";
 import { signInAnonymously } from "firebase/auth";
 import { collection, doc, getDoc, serverTimestamp, updateDoc } from "firebase/firestore";
 import { deleteObject, getDownloadURL, ref, uploadBytesResumable } from "firebase/storage";
-import { getFunctions, httpsCallable } from "firebase/functions";
-import { auth, db, storage, sendLms } from "firebaseConfig";
+import { httpsCallable } from "firebase/functions";
+import { db, sendLms } from "firebaseConfig";
+import { getTwoWeeksRegistrationServices } from "lib/twoWeeksQaSession";
 import {
   DEPOSIT_INFO,
   TWOWEEKS_ADMIN_PHONE,
@@ -10,16 +13,24 @@ import {
   TWOWEEKS_ROUND_ID,
   TWOWEEKS_ROUND_LABEL,
 } from "./constants";
-import { TWOWEEKS_DEPOSIT_AMOUNT, getDepositPolicySnapshot } from "../TwoWeeksShared/depositPolicy";
+import { DEPOSIT_MALE, DEPOSIT_FEMALE } from "../../constants/pricing";
+import { getDepositPolicySnapshot } from "../TwoWeeksShared/depositPolicy";
 import { getFullAgeFromBirth, normalizePhone, normalizeTimeSlotLabels } from "./helpers";
-import { isTwoWeeksTestPhone } from "../TwoWeeksShared/testAuth";
+import { isTwoWeeksTestPhone, isReservedTwoWeeksTestPhone } from "../TwoWeeksShared/testAuth";
 import { getRegistrationAttribution, getTwoWeeksInvite } from "lib/twoWeeksAttribution";
 import {
   TWOWEEKS_MAX_PROFILE_PHOTOS,
   TWOWEEKS_MIN_PROFILE_PHOTOS,
 } from "../TwoWeeksShared/profilePhotoPolicy";
 
-async function ensureApplicantAuth() {
+function isTwoWeeksAuthorizedTestIdentity(phone, identity = {}) {
+  return isTwoWeeksTestPhone(phone) ||
+    (isReservedTwoWeeksTestPhone(phone) && identity?.provider === "TEST_OTP" && identity?.verified === true);
+}
+
+async function ensureApplicantAuth(resources) {
+  const auth = resources.auth;
+  if (typeof auth.authStateReady === "function") await auth.authStateReady();
   if (auth.currentUser) return auth.currentUser;
   const credential = await signInAnonymously(auth);
   return credential.user;
@@ -36,8 +47,8 @@ export function isTwoWeeksReverificationError(error) {
       /지났|만료|없습|다시|일치하지|달라졌/.test(message));
 }
 
-async function validateApplicationSubmissionIdentity({ applicant, verifiedIdentity, phoneNormalized, testMode }) {
-  const functions = getFunctions(undefined, "asia-northeast3");
+async function validateApplicationSubmissionIdentity({ applicant, verifiedIdentity, phoneNormalized, testMode, resources }) {
+  const functions = resources.functions;
   const callable = httpsCallable(functions, "validateTwoWeeksApplicationSubmission");
 
   try {
@@ -67,7 +78,10 @@ async function validateApplicationSubmissionIdentity({ applicant, verifiedIdenti
       message.includes("기존 신청") ||
       String(error?.code || "").includes("already-exists")
     ) {
-      throw new Error(cleanMessage);
+      const rejected = new Error(cleanMessage);
+      rejected.code = error?.code || "";
+      rejected.details = error?.details || {};
+      throw rejected;
     }
 
     console.error("[TwoWeeks] application preflight failed:", {
@@ -80,22 +94,20 @@ async function validateApplicationSubmissionIdentity({ applicant, verifiedIdenti
 }
 
 export async function checkExistingTwoWeeksApplication({ verifiedIdentity, phone }) {
-  const applicant = await ensureApplicantAuth();
+  const resources = await getTwoWeeksRegistrationServices(phone, verifiedIdentity);
+  const applicant = await ensureApplicantAuth(resources);
   try {
     await validateApplicationSubmissionIdentity({
       applicant,
       verifiedIdentity,
       phoneNormalized: normalizePhone(phone),
-      testMode: isTwoWeeksTestPhone(phone),
+      testMode: isTwoWeeksAuthorizedTestIdentity(phone, verifiedIdentity),
+      resources,
     });
     return { existing: false, reason: "" };
   } catch (error) {
-    const message = String(error?.message || "");
-    if (message.includes("이미 가입") || message.includes("기존 신청") || message.includes("등록된 신청") ||
-      String(error?.code || "").includes("already-exists")) {
-      const reason = /본인인증 정보|동일한 본인|동일인|연락처를 변경/.test(message) ? "identity" : "phone";
-      return { existing: true, reason };
-    }
+    const reason = existingRegistrationReason(error);
+    if (reason) return {existing:true,reason};
     throw error;
   }
 }
@@ -106,8 +118,8 @@ export async function hasExistingTwoWeeksApplication(args) {
   return result.existing;
 }
 
-async function finalizeApplicationSubmission({ applicationId, applicationData, verificationDocument }) {
-  const functions = getFunctions(undefined, "asia-northeast3");
+async function finalizeApplicationSubmission({ applicationId, applicationData, verificationDocument, resources }) {
+  const functions = resources.functions;
   const callable = httpsCallable(functions, "finalizeTwoWeeksApplicationSubmission");
 
   try {
@@ -137,7 +149,7 @@ async function finalizeApplicationSubmission({ applicationId, applicationData, v
   }
 }
 
-async function cleanupUploadedApplicationFiles(fileMetas = []) {
+async function cleanupUploadedApplicationFiles(fileMetas = [], storage) {
   const uniquePaths = Array.from(
     new Set(
       fileMetas
@@ -168,13 +180,13 @@ function buildFileMeta(downloadURL, storagePath, file, extra = {}) {
   };
 }
 
-async function uploadImageFileWithBlurredPreview(file, storagePath, onProgress) {
+async function uploadImageFileWithBlurredPreview(file, storagePath, onProgress, storage) {
   // 투윅스는 제안 단계부터 등록 사진을 선명하게 공개한다.
   // 저장 공간과 업로드 시간을 늘리는 별도 블러 프리뷰는 생성하지 않는다.
-  return uploadFile(file, storagePath, onProgress);
+  return uploadFile(file, storagePath, onProgress, storage);
 }
 
-function uploadFile(file, storagePath, onProgress) {
+function uploadFile(file, storagePath, onProgress, storage) {
   return new Promise((resolve, reject) => {
     const storageRef = ref(storage, storagePath);
     const uploadTask = uploadBytesResumable(storageRef, file, { contentType: file.type || "application/octet-stream" });
@@ -232,19 +244,16 @@ function getSiteOrigin() {
   return "https://charmingsoup.com";
 }
 
-function buildApplicantSms(dashboardUrl, depositPolicy = "required") {
-  const lines = [
+function buildApplicantSms(dashboardUrl) {
+  return [
     "[투윅스] 소개 신청이 완료됐어요!",
     "작성해주신 프로필을 운영자가 검토한 뒤 안내드릴게요.",
-    depositPolicy === "waived"
-      ? "현재 모집회차의 만남보증금은 면제됩니다."
-      : "만남보증금은 필요한 시점에 별도 안내드릴게요. 지금은 입금하지 않으셔도 됩니다.",
+    "가입 시 입금은 필요하지 않습니다. 서로 만남을 수락하면 적용 이용료·보증금과 필요 금액을 별도로 안내합니다.",
     "",
     "신청현황 조회:",
     dashboardUrl,
     "조회할 때 휴대폰 번호로 발송되는 인증번호 6자리를 입력해주세요.",
-  ];
-  return lines.join("\n");
+  ].join("\n");
 }
 
 function buildAdminSms(form, applicationId) {
@@ -258,7 +267,7 @@ function buildAdminSms(form, applicationId) {
   ].join("\n");
 }
 
-async function sendApplicationNotifications({ form, applicationId, applicationRef, dashboardUrl, depositPolicy }) {
+async function sendApplicationNotifications({ form, applicationId, applicationRef, dashboardUrl }) {
   const applicantPhone = normalizePhone(form.phone);
   const results = {
     applicant: { status: "skipped" },
@@ -266,7 +275,7 @@ async function sendApplicationNotifications({ form, applicationId, applicationRe
   };
 
   try {
-    if (isTwoWeeksTestPhone(applicantPhone)) {
+    if (isTwoWeeksAuthorizedTestIdentity(applicantPhone, form?.identityVerifiedData)) {
       results.applicant = {
         status: "skipped",
         reason: "TEST_PHONE",
@@ -274,7 +283,7 @@ async function sendApplicationNotifications({ form, applicationId, applicationRe
         skippedAtClient: new Date().toISOString(),
       };
     } else if (applicantPhone) {
-      await sendLms(applicantPhone, buildApplicantSms(dashboardUrl, depositPolicy), "투윅스 신청 완료", { forceLms: true });
+      await sendLms(applicantPhone, buildApplicantSms(dashboardUrl), "투윅스 신청 완료", { forceLms: true });
       results.applicant = { status: "sent", sentAtClient: new Date().toISOString(), dashboardUrlIncluded: true };
     }
   } catch (error) {
@@ -283,8 +292,13 @@ async function sendApplicationNotifications({ form, applicationId, applicationRe
   }
 
   try {
-    await sendLms(TWOWEEKS_ADMIN_PHONE, buildAdminSms(form, applicationId), "투윅스 신규 신청", { forceLms: true });
-    results.admin = { status: "sent", sentAtClient: new Date().toISOString() };
+    // 격리된 QA 데이터로 운영 담당자에게 실제 SMS를 전송하지 않습니다.
+    if (isTwoWeeksAuthorizedTestIdentity(applicantPhone, form?.identityVerifiedData)) {
+      results.admin = { status: "skipped", reason: "TEST_PHONE" };
+    } else {
+      await sendLms(TWOWEEKS_ADMIN_PHONE, buildAdminSms(form, applicationId), "투윅스 신규 신청", { forceLms: true });
+      results.admin = { status: "sent", sentAtClient: new Date().toISOString() };
+    }
   } catch (error) {
     console.error("[TwoWeeks] admin sms failed:", error);
     results.admin = { status: "failed", errorMessage: error?.message || String(error) };
@@ -328,7 +342,7 @@ export async function createTwoWeeksApplication(form, options = {}) {
   const verifiedIdentity = form?.identityVerifiedData || {};
   const formPhoneNormalized = normalizePhone(form?.phone || "");
   const verifiedPhoneNormalized = normalizePhone(verifiedIdentity?.phone || "");
-  const testPhone = isTwoWeeksTestPhone(formPhoneNormalized);
+  const testPhone = isTwoWeeksAuthorizedTestIdentity(formPhoneNormalized, verifiedIdentity);
 
   if (!(form?.phoneVerified === true && verifiedIdentity?.verified === true)) {
     throw new Error("안전한 실제 만남을 위해 본인인증을 완료한 뒤 신청해주세요.");
@@ -342,10 +356,16 @@ export async function createTwoWeeksApplication(form, options = {}) {
     throw new Error("본인인증 확인정보가 만료되었습니다. 다시 본인인증해주세요.");
   }
 
-  onStatusChange?.("신청 준비 중입니다.");
+  onStatusChange?.("사진·인증자료를 준비하고 있어요. 큰 이미지는 자동으로 줄입니다.");
   onUploadProgress?.(0);
 
-  const applicant = await ensureApplicantAuth();
+  // Validate every file before uploading anything, including browser MIME aliases.
+  const normalizedPhotos = [];
+  for (const file of profilePhotoFiles) normalizedPhotos.push(await prepareRegistrationImage(file));
+  const normalizedDocument = await prepareRegistrationImage(form.verificationDocument, { document: true });
+  const resources = await getTwoWeeksRegistrationServices(formPhoneNormalized, verifiedIdentity);
+  const { db, storage } = resources;
+  const applicant = await ensureApplicantAuth(resources);
 
   onStatusChange?.("본인인증 상태를 확인 중입니다.");
   await validateApplicationSubmissionIdentity({
@@ -353,47 +373,61 @@ export async function createTwoWeeksApplication(form, options = {}) {
     verifiedIdentity,
     phoneNormalized: formPhoneNormalized,
     testMode: testPhone,
+    resources,
   });
 
   const applicationRef = doc(collection(db, "twoweeksApplications"));
   const applicationId = applicationRef.id;
   const basePath = `twoweeksApplications/${applicationId}/${applicant.uid}`;
 
-  const additionalPhotoFiles = (form.additionalPhotos || []).filter(Boolean);
+  if (resources.auth.currentUser?.uid !== applicant.uid) {
+    const error = new Error("로그인 세션이 달라졌습니다. 작성한 내용은 유지했으니 다시 본인인증해주세요.");
+    error.requiresReverification = true;
+    throw error;
+  }
+  const additionalPhotoFiles = normalizedPhotos.slice(1);
   const fileKeys = ["representativePhoto", ...additionalPhotoFiles.map((_, index) => `additionalPhoto_${index}`), "verificationDocument"];
   const track = createAggregateProgressTracker(fileKeys, onUploadProgress);
 
   onStatusChange?.("사진과 인증 자료를 업로드 중입니다.");
 
-  const representativePhoto = await uploadImageFileWithBlurredPreview(
-    form.representativePhoto,
-    `${basePath}/photos/representative_${Date.now()}_${safeFileName(form.representativePhoto.name)}`,
-    track("representativePhoto")
-  );
-
-  const additionalPhotos = await Promise.all(
-    additionalPhotoFiles.map((file, index) =>
-      uploadImageFileWithBlurredPreview(file, `${basePath}/photos/additional_${index + 1}_${Date.now()}_${safeFileName(file.name)}`, track(`additionalPhoto_${index}`))
-    )
-  );
-
-  const verificationDocument = await uploadFile(
-    form.verificationDocument,
-    `${basePath}/verification/verification_${Date.now()}_${safeFileName(form.verificationDocument.name)}`,
-    track("verificationDocument")
-  );
+  let representativePhoto;
+  let additionalPhotos;
+  let verificationDocument;
+  const attemptedPaths = [];
+  const upload = (file, path, progress) => {
+    attemptedPaths.push({ path });
+    return uploadImageFileWithBlurredPreview(file, path, progress, storage);
+  };
+  try {
+    representativePhoto = await upload(normalizedPhotos[0], `${basePath}/photos/representative_${Date.now()}_${safeFileName(normalizedPhotos[0].name)}`, track("representativePhoto"));
+    // Settle all parallel uploads before cleanup, so a late success cannot leave an orphan.
+    const results = await Promise.allSettled(additionalPhotoFiles.map((file, index) =>
+      upload(file, `${basePath}/photos/additional_${index + 1}_${Date.now()}_${safeFileName(file.name)}`, track(`additionalPhoto_${index}`))));
+    const failed = results.find(result => result.status === "rejected");
+    if (failed) throw failed.reason;
+    additionalPhotos = results.map(result => result.value);
+    verificationDocument = await upload(normalizedDocument, `${basePath}/verification/verification_${Date.now()}_${safeFileName(normalizedDocument.name)}`, track("verificationDocument"));
+  } catch (error) {
+    // No application has been finalized at this point. Delete only this attempt's paths.
+    await cleanupUploadedApplicationFiles(attemptedPaths, storage);
+    console.error("[TwoWeeks] registration upload failed", { code: error?.code || "unknown", attemptedFiles: attemptedPaths.length });
+    throw error;
+  }
 
   onStatusChange?.("신청 정보를 저장 중입니다.");
 
   const birthYear = Number(form.birthYear);
-  const birthDate = form.identityVerifiedData?.birth || "";
+  // QA validates the phone only: use the year entered in the editable test profile.
+  // Synthetic Jan 1 date is exclusive to server-authorized TEST_OTP applications.
+  const birthDate = testPhone ? `${birthYear}0101` : (form.identityVerifiedData?.birth || "");
   const age = getFullAgeFromBirth(birthDate, birthYear);
   const phoneNormalized = normalizePhone(form.phone);
 
   const applicationData = {
     schemaVersion: 4,
     source: "twoweeks_mvp_web",
-    testMode: isTwoWeeksTestPhone(phoneNormalized),
+    testMode: isTwoWeeksAuthorizedTestIdentity(phoneNormalized, form.identityVerifiedData),
     roundId: TWOWEEKS_ROUND_ID,
     roundLabel: TWOWEEKS_ROUND_LABEL,
 
@@ -453,8 +487,8 @@ export async function createTwoWeeksApplication(form, options = {}) {
     matchingPreferences: {
       marriagePlan: form.marriagePlan,
       childrenPlan: form.childrenPlan,
-      religion: form.religion,
-      religionPreference: form.religionPreference,
+      religion: form.consents?.religionSensitive === true ? form.religion : "",
+      religionPreference: form.consents?.religionSensitive === true ? form.religionPreference : "",
       smoking: form.smoking,
       smokingPreference: form.smokingPreference,
       drinkingFrequency: form.drinkingFrequency,
@@ -501,6 +535,7 @@ export async function createTwoWeeksApplication(form, options = {}) {
       verificationDocumentStoredPrivately: Boolean(verificationDocument),
     },
 
+    communityProfile:{required:form.strictPreferences||[],types:form.charmTypes||[],priorities:form.idealPriorities||[],impressions:form.idealImpressions||[]},
     profileTraits: {
       mbti: form.mbti || "",
       interests: Array.isArray(form.interests) ? form.interests.slice(0, 3) : [],
@@ -508,20 +543,22 @@ export async function createTwoWeeksApplication(form, options = {}) {
 
     deposit: {
       ...DEPOSIT_INFO,
-      policy: form.gender === "female" && TWOWEEKS_ROUND_ID === "twoweeks_beta_1" ? "waived" : "required",
+      policy: "required",
       // 실제 수납은 운영자가 필요한 시점에 별도 요청합니다.
       requestStage: "later",
       requestedAtClient: null,
       status: "pending",
+      waived: false,
       balance: 0,
-      requiredBalance: TWOWEEKS_DEPOSIT_AMOUNT,
-      topUpRequiredAmount: TWOWEEKS_DEPOSIT_AMOUNT,
+      requiredBalance: form.gender === "female" ? DEPOSIT_FEMALE : DEPOSIT_MALE,
+      amount: form.gender === "female" ? DEPOSIT_FEMALE : DEPOSIT_MALE,
+      topUpRequiredAmount: form.gender === "female" ? DEPOSIT_FEMALE : DEPOSIT_MALE,
       totalDeposited: 0,
       totalDeducted: 0,
       participationEligible: false,
       history: [],
       purpose: "신청 진정성 확인 및 노쇼 방지",
-      policySnapshot: getDepositPolicySnapshot(TWOWEEKS_DEPOSIT_AMOUNT),
+      policySnapshot: getDepositPolicySnapshot(form.gender === "female" ? DEPOSIT_FEMALE : DEPOSIT_MALE),
     },
 
     disclosurePolicySnapshot: {
@@ -539,6 +576,7 @@ export async function createTwoWeeksApplication(form, options = {}) {
       noShowDeposit: form.consents.noShowDeposit === true,
       falseInfo: form.consents.falseInfo === true,
       marketing: form.consents.marketing === true,
+      religionSensitive: form.consents.religionSensitive === true,
       agreedAtClient: new Date().toISOString(),
     },
 
@@ -553,6 +591,7 @@ export async function createTwoWeeksApplication(form, options = {}) {
       applicationId,
       applicationData,
       verificationDocument,
+      resources,
     });
   } catch (error) {
     // Callable의 응답만 유실되고 서버 트랜잭션이 이미 성공했을 수 있습니다.
@@ -583,7 +622,7 @@ export async function createTwoWeeksApplication(form, options = {}) {
       if (definiteRejection) {
         await cleanupUploadedApplicationFiles([
           representativePhoto, ...additionalPhotos, verificationDocument,
-        ]);
+        ], storage);
       }
       throw error;
     }

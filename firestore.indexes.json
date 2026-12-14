@@ -101,6 +101,34 @@
           "order": "DESCENDING"
         }
       ]
+    },
+    {
+      "collectionGroup": "twoweeksMatches",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "maleApplicationId",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "privacyPolicyVersion",
+          "order": "ASCENDING"
+        }
+      ]
+    },
+    {
+      "collectionGroup": "twoweeksMatches",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "femaleApplicationId",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "privacyPolicyVersion",
+          "order": "ASCENDING"
+        }
+      ]
     }
   ],
   "fieldOverrides": []

@@ -45,26 +45,15 @@ function recommendSanction(summary = {}, eventType = "", nowMs = Date.now()) {
         needsAdminReview: false,
       };
     }
-    return {
-      status: "next_round_restricted",
-      noShowCount,
-      sameDayCancelCount,
-      restrictionRemainingRounds: 1,
-      restrictedUntilMs: nowMs + (14 * DAY_MS),
-      needsAdminReview: false,
-    };
+    return { status: "warning", noShowCount, sameDayCancelCount, needsAdminReview: false };
   }
 
   if (eventType === "same_day_cancel") {
-    if (sameDayCancelCount >= 2) {
-      return {
-        status: "next_round_restricted",
-        noShowCount,
-        sameDayCancelCount,
-        restrictionRemainingRounds: 1,
-        restrictedUntilMs: nowMs + (14 * DAY_MS),
-        needsAdminReview: false,
-      };
+    if (sameDayCancelCount >= 3) {
+      return { status: "manual_review", noShowCount, sameDayCancelCount, needsAdminReview: true };
+    }
+    if (sameDayCancelCount === 2) {
+      return { status: "warning", noShowCount, sameDayCancelCount, needsAdminReview: true };
     }
     return { status: "warning", noShowCount, sameDayCancelCount, needsAdminReview: false };
   }

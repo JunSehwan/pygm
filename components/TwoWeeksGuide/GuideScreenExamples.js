@@ -9,7 +9,7 @@ import {
 } from "react-icons/fi";
 
 function ScreenShell({ eyebrow, title, activeTab, children }) {
-  const tabs = ["대상후보", "일정조율", "신청현황", "예치금"];
+  const tabs = ["대상후보", "일정조율", "신청현황", "만남 보증금"];
 
   return (
     <article className="h-full min-w-[286px] overflow-hidden rounded-[28px] border border-slate-200 bg-[#f0f2f5] shadow-[0_22px_70px_rgba(15,23,42,0.09)] sm:min-w-[340px] lg:min-w-0">
@@ -154,11 +154,11 @@ function MeetingScreen() {
 
 function DepositScreen() {
   return (
-    <ScreenShell eyebrow="DEPOSIT" title="내 예치금 현황" activeTab="예치금">
+    <ScreenShell eyebrow="DEPOSIT" title="내 만남 보증금 현황" activeTab="만남 보증금">
       <div className="grid grid-cols-2 gap-2">
         <div className="rounded-2xl bg-white p-4 shadow-sm">
           <div className="text-[9px] font-bold text-slate-500">현재 잔액</div>
-          <div className="mt-2 text-xl font-black tracking-[-0.04em] text-slate-950">30,000원</div>
+          <div className="mt-2 text-xl font-black tracking-[-0.04em] text-slate-950">20,000원</div>
         </div>
         <div className="rounded-2xl bg-white p-4 shadow-sm">
           <div className="text-[9px] font-bold text-slate-500">누적 차감</div>
@@ -170,11 +170,11 @@ function DepositScreen() {
           <FiShield aria-hidden="true" /> 다음 매칭 참여 가능
         </div>
         <div className="mt-2 text-[10px] font-semibold leading-5 text-emerald-800">
-          회원별 기준 예치금이 충족되어 있습니다.
+          회원별 기준 만남 보증금이 충족되어 있습니다.
         </div>
       </div>
       <div className="mt-3 rounded-[22px] bg-white p-4 shadow-sm">
-        <div className="text-xs font-black text-slate-950">예치금 반환</div>
+        <div className="text-xs font-black text-slate-950">만남 보증금 반환</div>
         <div className="mt-2 text-[10px] font-semibold leading-5 text-slate-500">
           진행 중인 만남이 없을 때 반환 계좌를 입력해 요청할 수 있습니다.
         </div>
@@ -196,7 +196,7 @@ export default function GuideScreenExamples() {
             신청현황에서 순서대로 안내합니다.
           </h2>
           <p className="mt-4 break-keep text-base font-medium leading-8 text-slate-600 md:text-lg">
-            제안 확인부터 일정·카페 선택, 당일 안내와 예치금 확인까지 각각의 탭에서 필요한 행동만 보여드립니다.
+            제안 확인부터 일정·카페 선택, 당일 안내와 만남 보증금 확인까지 각각의 탭에서 필요한 행동만 보여드립니다.
           </p>
         </div>
 

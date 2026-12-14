@@ -1,3 +1,5 @@
+import { isVerifiedPreview, recoverCurrentProfile } from "./currentProfileRecovery.mjs";
+import { prepareRegistrationImage } from "../TwoWeeksRegister/registrationUploadPolicy.mjs";
 import { signInAnonymously, signInWithCustomToken } from "firebase/auth";
 import {
   collection,
@@ -6,6 +8,7 @@ import {
   getDocs,
   increment,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
@@ -15,6 +18,8 @@ import { getDownloadURL, ref, uploadBytesResumable } from "firebase/storage";
 import { getFunctions, httpsCallable } from "firebase/functions";
 import { auth, db, storage, sendLms } from "firebaseConfig";
 import { TWOWEEKS_ROUND_ID } from "./constants";
+import { getTwoWeeksQaServices, signInTwoWeeksQa } from "lib/twoWeeksQaSession";
+import { isReservedTwoWeeksTestPhone } from "../TwoWeeksShared/testAuth";
 import { TWOWEEKS_MAX_PROFILE_PHOTOS } from "../TwoWeeksShared/profilePhotoPolicy";
 import {
   getApplicationTimeValue,
@@ -61,15 +66,18 @@ function toConsumerError(error, fallback = "잠시 후 다시 시도해주세요
 
 function mapDoc(snap) {
   return {
-    id: snap.id,
     ...snap.data(),
+    id: snap.id,
   };
 }
 
 export async function loadActiveCafeCandidates() {
   try {
+    const qa = getTwoWeeksQaServices();
+    if (typeof qa.auth.authStateReady === "function") await qa.auth.authStateReady();
+    const cafeDb = qa.auth.currentUser?.uid?.startsWith("twqa_") ? qa.db : db;
     const snap = await getDocs(
-      query(collection(db, "twoweeksCafeCandidates"), where("status", "==", "active"))
+      query(collection(cafeDb, "twoweeksCafeCandidates"), where("status", "==", "active"))
     );
 
     return snap.docs
@@ -89,9 +97,6 @@ export async function loadActiveCafeCandidates() {
     return [];
   }
 }
-
-const RESPONSE_DUE_DAYS = 2;
-const SCHEDULE_DUE_DAYS = 2;
 
 function getTimeMs(value) {
   if (!value) return 0;
@@ -146,10 +151,6 @@ function assertMeetingDay(matchData = {}) {
   if (!todayKey || meetingDayKey !== todayKey) {
     throw new Error("현장사진과 도착 확인은 약속 당일에만 사용할 수 있습니다.");
   }
-}
-
-function addDaysClient(days = 2) {
-  return new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString();
 }
 
 function getSiteOrigin() {
@@ -210,10 +211,10 @@ async function sendEventSms(application = {}, title = "", lines = []) {
   const phone = getApplicationPhone(application);
 
   if (!phone) {
-    return {
-      status: "skipped",
-      reason: "NO_PHONE",
-    };
+    return { status: "skipped", reason: "NO_PHONE" };
+  }
+  if (application.testMode === true || isReservedTwoWeeksTestPhone(phone)) {
+    return { status: "skipped", reason: "TEST_ACCOUNT" };
   }
 
   try {
@@ -238,13 +239,13 @@ async function sendEventSms(application = {}, title = "", lines = []) {
   }
 }
 
-async function notifyMutualAcceptedSchedule({ matchId = "", viewerApplicationId = "" } = {}) {
+async function notifyMutualAcceptedSchedule({ matchId = "", viewerApplicationId = "", viewerApplication = {} } = {}) {
   if (!matchId || !viewerApplicationId) {
     return { status: "skipped", reason: "MISSING_MATCH" };
   }
 
   try {
-    const functions = getFunctions(undefined, "asia-northeast3");
+    const functions = await getFeedbackViewerFunctions(viewerApplication);
     const callable = httpsCallable(functions, "notifyTwoWeeksMutualAccepted");
     const result = await callable({ matchId, viewerApplicationId });
 
@@ -258,13 +259,13 @@ async function notifyMutualAcceptedSchedule({ matchId = "", viewerApplicationId 
   }
 }
 
-async function notifyProposalDeclined({ matchId = "", declinedByApplicationId = "", declineReason = null } = {}) {
+async function notifyProposalDeclined({ matchId = "", declinedByApplicationId = "", declineReason = null, viewerApplication = {} } = {}) {
   if (!matchId || !declinedByApplicationId || !declineReason?.code) {
     return { status: "skipped", reason: "MISSING_MATCH" };
   }
 
   try {
-    const functions = getFunctions(undefined, "asia-northeast3");
+    const functions = await getFeedbackViewerFunctions(viewerApplication);
     const callable = httpsCallable(functions, "notifyTwoWeeksProposalDeclined");
     const result = await callable({ matchId, declinedByApplicationId, declineReason });
 
@@ -278,32 +279,40 @@ async function notifyProposalDeclined({ matchId = "", declinedByApplicationId = 
   }
 }
 
-async function getResponseDoc(viewerApplicationId, candidateApplicationId) {
+
+// A signed QA member has a separate Firebase app so that its Firestore reads
+// never depend on the CharmingSoup administrator's shared/default auth state.
+function getDashboardViewerDb(viewerApplication = {}) {
+  const expectedUid = String(viewerApplication?.uid || "");
+  // Never fall back to the operator's shared Firestore for an isolated QA
+  // application, even if its member session expired meanwhile.
+  if (expectedUid.startsWith("twqa_")) return getTwoWeeksQaServices().db;
+  return db;
+}
+
+async function getResponseDoc(viewerApplicationId, candidateApplicationId, matchId = "", viewerDb = db) {
   if (!viewerApplicationId || !candidateApplicationId) return null;
 
   try {
-    const responseSnap = await getDoc(doc(db, "twoweeksProposalResponses", `${viewerApplicationId}_${candidateApplicationId}`));
+    const responseSnap = await getDoc(doc(viewerDb, "twoweeksProposalResponses", `${viewerApplicationId}_${candidateApplicationId}`));
     if (!responseSnap.exists()) return null;
-    return {
-      id: responseSnap.id,
-      ...responseSnap.data(),
-    };
+    const data = responseSnap.data() || {};
+    // 동일한 신청자 조합의 오래된 응답은 새 매칭에 재사용하지 않습니다.
+    if (!matchId || data.matchId !== matchId) return null;
+    return { ...data, id: responseSnap.id };
   } catch (error) {
     console.warn("[TwoWeeksProposal] response read failed:", error?.code || error?.message || error);
     return null;
   }
 }
 
-async function getMatchDoc(matchId) {
+async function getMatchDoc(matchId, viewerDb = db) {
   if (!matchId) return null;
 
   try {
-    const matchSnap = await getDoc(doc(db, "twoweeksMatches", matchId));
+    const matchSnap = await getDoc(doc(viewerDb, "twoweeksMatches", matchId));
     if (!matchSnap.exists()) return null;
-    return {
-      id: matchSnap.id,
-      ...matchSnap.data(),
-    };
+    return mapDoc(matchSnap);
   } catch (error) {
     console.warn("[TwoWeeksProposal] match read failed:", error?.code || error?.message || error);
     return null;
@@ -397,20 +406,8 @@ function isPhotoRevealedForMatch(match = {}) {
   );
 }
 
-function isOrganizationVisibleForMatch(match = {}, bothAccepted = false) {
-  const status = String(match?.status || "");
-  const scheduleStatus = String(match?.scheduleStatus || match?.schedule?.status || "");
-
-  return (
-    bothAccepted ||
-    status === "mutualAccepted" ||
-    status === "confirmed" ||
-    ["ready", "waiting_counterpart", "needs_final_choice", "place_pending", "confirmed"].includes(scheduleStatus)
-  );
-}
-
 function getProposalPhotoUrl(photo = {}) {
-  return photo?.url || photo?.downloadURL || photo?.originalUrl || "";
+  return typeof photo === "string" ? photo : photo?.url || photo?.downloadURL || photo?.originalUrl || "";
 }
 
 function sanitizePhotoForProposalStage(photo = {}) {
@@ -444,11 +441,13 @@ function sanitizeCandidateApplicationForViewer(candidate = {}, options = {}) {
   const identity = candidate.identity || {};
   const matchingPreferences = candidate.matchingPreferences || basic.matchingPreferences || {};
   const photoRevealed = options.photoRevealed === true;
-  const organizationVisible = options.organizationVisible === true;
+  const organizationVisible = false;
+
   const mapPhoto = sanitizePhotoForProposalStage;
 
   return {
     id: candidate.id,
+    publicExperience:candidate.publicExperience || null,
     roundId: candidate.roundId || "",
     roundLabel: candidate.roundLabel || "",
     status: candidate.status || "",
@@ -471,18 +470,25 @@ function sanitizeCandidateApplicationForViewer(candidate = {}, options = {}) {
     },
     identity: {
       jobCategory: identity.jobCategory || "",
-      organizationName: organizationVisible ? identity.organizationName || "" : "",
+      companyScale: identity.companyScale || "",
+      educationLevel: identity.educationLevel || "",
+      schoolName: "",
+      organizationName: "",
       representativePhoto: mapPhoto(identity.representativePhoto),
       additionalPhotos: Array.isArray(identity.additionalPhotos)
         ? identity.additionalPhotos.map(mapPhoto).filter(Boolean)
         : [],
       verificationDocument: null,
     },
+    profileTraits: {
+      mbti: candidate.profileTraits?.mbti || "",
+      interests: Array.isArray(candidate.profileTraits?.interests) ? candidate.profileTraits.interests.slice(0, 10) : [],
+    },
     matchingPreferences: {
       marriagePlan: matchingPreferences.marriagePlan || "",
       childrenPlan: matchingPreferences.childrenPlan || "",
-      religion: matchingPreferences.religion || "",
-      religionPreference: matchingPreferences.religionPreference || "",
+      religion: candidate?.consents?.religionSensitive === true ? matchingPreferences.religion || "" : "",
+      religionPreference: candidate?.consents?.religionSensitive === true ? matchingPreferences.religionPreference || "" : "",
       smoking: matchingPreferences.smoking || "",
       smokingPreference: matchingPreferences.smokingPreference || "",
       drinkingFrequency: matchingPreferences.drinkingFrequency || "",
@@ -493,16 +499,30 @@ function sanitizeCandidateApplicationForViewer(candidate = {}, options = {}) {
       organizationRedacted: !organizationVisible,
       sanitizedForDashboard: true,
       source: "matched_candidate_clear_v1",
+      religionConsentVerified: candidate?.consents?.religionSensitive === true,
+      profileDetailsVersion: "v2",
     },
   };
 }
 
 function buildCandidatePreviewForViewerFromMatch(match = {}, viewerApplicationId = "") {
-  const previews = match?.candidatePreviews || match?.candidatePreviewByApplicationId || {};
-  const preview = previews?.[viewerApplicationId] || null;
+  const preview = match?.candidatePreviews?.[viewerApplicationId] || match?.candidatePreviewByApplicationId?.[viewerApplicationId];
 
   if (!preview?.id) return null;
-  return preview;
+  if (preview.disclosure?.profilePrivacyVersion !== "private_org_v1") return null;
+  // Archived snapshots lack verifiable separate-consent evidence.
+  // Keep the match history intact but suppress unverified sensitive details.
+  const clean = sanitizeCandidateApplicationForViewer({
+    ...preview,
+    consents: {religionSensitive: preview.disclosure?.religionConsentVerified === true},
+  }, {photoRevealed: isPhotoRevealedForMatch(match)});
+  clean.disclosure.proposalPhotosVisible = preview.disclosure?.proposalPhotosVisible === true;
+  clean.disclosure.source = preview.disclosure?.source || "";
+  if (clean.identity.representativePhoto) {
+    clean.identity.representativePhoto.proposalVisible = preview.identity?.representativePhoto?.proposalVisible === true;
+  }
+  clean.disclosure.profilePrivacyVersion = "private_org_v1";
+  return clean;
 }
 
 function hasClearProposalPhotos(candidate = {}) {
@@ -516,27 +536,65 @@ function hasClearProposalPhotos(candidate = {}) {
   );
 }
 
-async function loadClearMatchedCandidateFromFunction({ viewerApplication = {}, match = {} }) {
-  const viewerApplicationId = String(viewerApplication?.id || "").trim();
-  const matchId = String(match?.id || "").trim();
-  if (!viewerApplicationId || !matchId) return null;
+// All member-scoped actions must use the same verified applicant session.
+// QA users live in their own Firebase app; the default app can be an operator.
+export async function getMemberServices(viewerApplication = {}) {
+  const expectedUid = String(viewerApplication?.uid || "").trim();
+  if (expectedUid.startsWith("twqa_")) {
+    const qa = getTwoWeeksQaServices();
+    if (typeof qa.auth.authStateReady === "function") await qa.auth.authStateReady();
+    const phone = expectedUid.slice("twqa_".length);
+    if (qa.auth.currentUser?.uid === expectedUid && isReservedTwoWeeksTestPhone(phone)) {
+      const result = await qa.auth.currentUser.getIdTokenResult();
+      if (result?.claims?.twoweeksQa === true && result?.claims?.twoweeksQaPhone === phone) {
+        return { ...qa, user: qa.auth.currentUser };
+      }
+    }
+    // Never fall back to the shared administrator Auth for a QA applicant.
+    throw new Error("테스트 계정 인증이 만료되었습니다. 해당 번호로 신청현황을 다시 인증해주세요.");
+  }
+  const user = await ensureAuth();
+  if (!user) throw new Error("신청현황 인증이 필요합니다. 다시 로그인해주세요.");
+  return { auth, db, storage, functions: getFunctions(undefined, "asia-northeast3"), user };
+}
 
+// Keep the applicant's verified Firebase session for deposit reports (including isolated QA).
+// Never use the default admin/Auth app on behalf of a test applicant.
+export async function reportTwoWeeksMeetingDeposit({viewerApplication = {}, matchId = ""} = {}) {
+  if (!viewerApplication?.id || !matchId) throw new Error("보증금 요청 정보를 확인해주세요.");
+  const member = await getMemberServices(viewerApplication);
+  const callable = httpsCallable(member.functions, "manageTwoWeeksMeetingDeposit");
+  const result = await callable({action: "report_paid", matchId, applicationId: viewerApplication.id});
+  return result.data || {};
+}
+
+async function getFeedbackViewerFunctions(viewerApplication = {}) {
+  return (await getMemberServices(viewerApplication)).functions;
+}
+
+export async function loadFeedbackPartnerProfile({ viewerApplicationId = "", matchId = "", viewerApplication = {} } = {}) {
+  if (!viewerApplicationId || !matchId) throw new Error("조회할 만남을 확인할 수 없습니다.");
+  const functions = await getFeedbackViewerFunctions(viewerApplication);
+  const callable = httpsCallable(functions, "getTwoWeeksMatchedCandidateProfile");
+  const result = await callable({ viewerApplicationId, matchId });
+  if (!result?.data?.candidate?.id) throw new Error("상대 프로필을 불러오지 못했습니다.");
+  return result.data.candidate;
+}
+
+async function loadCurrentProfileFromServer(viewerApplication, matchId) {
+  if (!viewerApplication?.id || !matchId) return null;
   try {
-    await ensureAuth();
-    const functions = getFunctions(undefined, "asia-northeast3");
+    const functions = await getFeedbackViewerFunctions(viewerApplication);
     const callable = httpsCallable(functions, "getTwoWeeksMatchedCandidateProfile");
-    const result = await callable({ viewerApplicationId, matchId });
-    return result?.data?.candidate || null;
+    const result = await callable({ viewerApplicationId: viewerApplication.id, matchId });
+    return result.data;
   } catch (error) {
-    console.warn(
-      "[TwoWeeksProposal] clear matched candidate load skipped:",
-      error?.code || error?.message || error
-    );
+    console.warn("[TwoWeeksProposal] matched profile unavailable:", error?.code || "unknown");
     return null;
   }
 }
 
-async function getMatchesForApplication(applicationId = "") {
+async function getMatchesForApplication(applicationId = "", viewerDb = db) {
   if (!applicationId) return [];
 
   const results = new Map();
@@ -544,7 +602,7 @@ async function getMatchesForApplication(applicationId = "") {
   const run = async (fieldPath) => {
     try {
       const snap = await getDocs(
-        query(collection(db, "twoweeksMatches"), where(fieldPath, "==", applicationId))
+        query(collection(viewerDb, "twoweeksMatches"), where(fieldPath, "==", applicationId), where("privacyPolicyVersion", "==", "private_org_v1"))
       );
 
       snap.docs.forEach((item) => results.set(item.id, mapDoc(item)));
@@ -559,63 +617,51 @@ async function getMatchesForApplication(applicationId = "") {
   return Array.from(results.values());
 }
 
-async function findBestMatchByPair(viewerApplicationId = "", candidateApplicationId = "") {
-  const matches = await getMatchesForApplication(viewerApplicationId);
+async function findBestMatchByPair(viewerApplicationId = "", candidateApplicationId = "", viewerDb = db) {
+  const matches = await getMatchesForApplication(viewerApplicationId, viewerDb);
   return pickBestDashboardMatch(
     matches.filter((match) => isSamePairMatch(match, viewerApplicationId, candidateApplicationId))
   );
 }
 
-async function loadMatchCandidateFromMatch(viewerApplication = {}, match = {}, allApplications = []) {
+async function loadMatchCandidateFromMatch(viewerApplication = {}, match = {}, fetchedProfile = null, refreshProfile = false) {
   if (!viewerApplication?.id || !match?.id) return null;
 
   const candidateApplicationId = getCounterpartApplicationIdFromMatch(match, viewerApplication.id);
   if (!candidateApplicationId) return null;
 
-  const viewerResponse = await getResponseDoc(viewerApplication.id, candidateApplicationId);
-  const counterpartResponse = await getResponseDoc(candidateApplicationId, viewerApplication.id);
+  const viewerResponse = await getResponseDoc(viewerApplication.id, candidateApplicationId, match.id, getDashboardViewerDb(viewerApplication));
+  // For independent decisions, nobody receives the other person's answer
+  // until both respondents have finished (or the deadline ends the match).
+  const decisionStillPrivate = match.proposalDecisionPolicy === "independent_until_both_or_deadline_v1" && match.status === "proposed";
+  const counterpartResponse = decisionStillPrivate ? null :
+    await getResponseDoc(candidateApplicationId, viewerApplication.id, match.id, getDashboardViewerDb(viewerApplication));
   const scheduleStatus = String(match?.scheduleStatus || match?.schedule?.status || "");
   const bothAccepted =
-    viewerResponse?.response === "accepted" ||
-    counterpartResponse?.response === "accepted" ||
+    (viewerResponse?.response === "accepted" && counterpartResponse?.response === "accepted") ||
     match?.status === "mutualAccepted" ||
     match?.status === "confirmed" ||
     scheduleStatus === "confirmed" ||
     Boolean(match?.finalMeeting);
 
   const photoRevealed = isPhotoRevealedForMatch(match);
-  const organizationVisible = isOrganizationVisibleForMatch(match, bothAccepted);
-  const matchPreview = buildCandidatePreviewForViewerFromMatch(match, viewerApplication.id);
-  let candidate = matchPreview;
-
-  // 신규 매칭은 match.candidatePreviews에 선명한 사진만 저장한다.
-  // 기존 매칭에 흐림 프리뷰가 남아 있으면 서버 함수가 참여자와 접근 토큰을 검증한 뒤
-  // 민감정보를 제외한 선명한 후보 프로필만 반환하고, 해당 매칭 스냅샷도 clear_v1로 갱신한다.
-  if (!hasClearProposalPhotos(candidate) || (organizationVisible && !candidate?.identity?.organizationName)) {
-    const clearCandidate = await loadClearMatchedCandidateFromFunction({ viewerApplication, match });
-    if (clearCandidate?.id) candidate = clearCandidate;
+  const cached = buildCandidatePreviewForViewerFromMatch(match, viewerApplication.id);
+  let candidate = isVerifiedPreview(cached, candidateApplicationId) ? cached : null;
+  let currentPairUnavailable = false;
+  if (refreshProfile || !hasClearProposalPhotos(candidate)) {
+    const result = fetchedProfile || await loadCurrentProfileFromServer(viewerApplication, match.id);
+    if (isVerifiedPreview(result?.candidate, candidateApplicationId)) candidate = result.candidate;
+    else if (refreshProfile) candidate = null;
+    currentPairUnavailable = match.status === "proposed" && result?.profileMatchId === match.id && !result.proposalView;
   }
-
-  if (!candidate) {
-    candidate = sanitizeCandidateApplicationForViewer(
-      {
-        id: candidateApplicationId,
-        basic: {},
-        identity: {
-          representativePhoto: { originalMissing: true },
-          additionalPhotos: [],
-        },
-      },
-      { photoRevealed, organizationVisible }
-    );
-  }
-
-  if (!candidate) return null;
 
   return {
     candidate,
-    score: match?.matchingCompatibility || { total: match?.scoreTotal || 0, complete: false, reasons: [] },
-    source: hasClearProposalPhotos(candidate) ? "match_clear_preview" : "match_preview_missing",
+    score: {
+      ...(match?.matchingCompatibility || { total: match?.scoreTotal || 0, complete: false, reasons: [] }),
+      operatorNote: match?.operatorRecommendationNote || "",
+    },
+    source: currentPairUnavailable ? "current_profile_unavailable" : hasClearProposalPhotos(candidate) ? "match_clear_preview" : "match_preview_missing",
     matchId: match.id,
     match,
     schedule: match?.schedule || {},
@@ -634,8 +680,8 @@ async function loadHistoricalMatchForDashboard(viewerApplication = {}, match = {
   if (!candidateApplicationId) return null;
 
   const [viewerResponse, counterpartResponse] = await Promise.all([
-    getResponseDoc(viewerApplication.id, candidateApplicationId),
-    getResponseDoc(candidateApplicationId, viewerApplication.id),
+    getResponseDoc(viewerApplication.id, candidateApplicationId, match.id, getDashboardViewerDb(viewerApplication)),
+    getResponseDoc(candidateApplicationId, viewerApplication.id, match.id, getDashboardViewerDb(viewerApplication)),
   ]);
 
   // 종료 이력은 결과 탭에 필요한 매칭/일정/응답만 반환한다.
@@ -660,12 +706,12 @@ async function loadLatestMatchForApplication(viewerApplication = {}, allApplicat
 
   const lastCompletedMatchId = String(viewerApplication?.lastCompletedMatchId || "").trim();
   if (lastCompletedMatchId) {
-    const lastCompletedMatch = await getMatchDoc(lastCompletedMatchId);
+    const lastCompletedMatch = await getMatchDoc(lastCompletedMatchId, getDashboardViewerDb(viewerApplication));
     const historicalMatch = await loadHistoricalMatchForDashboard(viewerApplication, lastCompletedMatch);
     if (historicalMatch) return historicalMatch;
   }
 
-  const matches = await getMatchesForApplication(viewerApplication.id);
+  const matches = await getMatchesForApplication(viewerApplication.id, getDashboardViewerDb(viewerApplication));
   const match = pickBestDashboardMatch(matches);
 
   return loadHistoricalMatchForDashboard(viewerApplication, match);
@@ -782,61 +828,38 @@ function pickDashboardApplication(applications = [], preferredApplicationId = ""
 }
 
 
-async function loadCurrentProposalCandidate(viewerApplication = {}, allApplications = []) {
+async function loadCurrentProposalCandidate(viewerApplication = {}, refreshProfile = false) {
   const candidateApplicationId =
     viewerApplication?.currentProposal?.candidateApplicationId ||
     viewerApplication?.currentProposal?.candidateId ||
     viewerApplication?.proposal?.candidateApplicationId ||
     "";
 
-  if (!candidateApplicationId) return null;
-
   const currentProposalMatchId = viewerApplication?.currentProposal?.matchId || "";
-  let match = await getMatchDoc(currentProposalMatchId);
+  if (!candidateApplicationId && !currentProposalMatchId) return null;
+  let match = await getMatchDoc(currentProposalMatchId, getDashboardViewerDb(viewerApplication));
 
-  // 신청자 문서의 currentProposal.matchId가 비어 있거나 오래된 경우,
-  // 실제 twoweeksMatches 이력에서 같은 남녀 조합의 최신 매칭을 다시 찾는다.
-  if (!match || (!match?.schedule && !match?.finalMeeting && !match?.status)) {
-    const pairMatch = await findBestMatchByPair(viewerApplication.id, candidateApplicationId);
+  // Only search history when the application has no explicit match pointer.
+  if (!currentProposalMatchId) {
+    const pairMatch = await findBestMatchByPair(viewerApplication.id, candidateApplicationId, getDashboardViewerDb(viewerApplication));
     if (pairMatch) match = pairMatch;
   }
 
-  if (match?.id) {
-    return loadMatchCandidateFromMatch(viewerApplication, match, allApplications);
+  if (isSamePairMatch(match, viewerApplication.id, candidateApplicationId) && (!currentProposalMatchId || match.id === currentProposalMatchId)) {
+    const feedbackEnded = match.status === "completed" && (
+      ["completed", "timeout_processed", "reviewed", "issue_reported"].includes(String(match.feedbackStatus || "")) ||
+      String(viewerApplication?.lastFeedback?.matchId || "") === String(match.id)
+    );
+    if (feedbackEnded || getMatchStatusRank(match) === 0) return loadHistoricalMatchForDashboard(viewerApplication, match);
+    return loadMatchCandidateFromMatch(viewerApplication, match, null, refreshProfile);
   }
 
-  // match 문서가 없는 레거시 데이터는 참여자 검증을 할 수 없어 안전한 placeholder만 반환한다.
-  const safeCandidate = sanitizeCandidateApplicationForViewer(
-    {
-      id: candidateApplicationId,
-      basic: {},
-      identity: {
-        representativePhoto: { securePreviewMissing: true },
-        additionalPhotos: [],
-      },
-    },
-    { photoRevealed: false, organizationVisible: false }
-  );
-
-  const viewerResponse = await getResponseDoc(viewerApplication.id, candidateApplicationId);
-  const counterpartResponse = await getResponseDoc(candidateApplicationId, viewerApplication.id);
-  const bothAccepted = viewerResponse?.response === "accepted" || counterpartResponse?.response === "accepted";
-
-  return {
-    candidate: safeCandidate,
-    score: { total: 0 },
-    source: "legacy_secure_placeholder",
-    matchId: currentProposalMatchId,
-    match,
-    schedule: {},
-    finalMeeting: null,
-    photoRevealStatus: "hidden",
-    viewerResponse,
-    counterpartResponse,
-    bothAccepted,
-  };
+  return recoverCurrentProfile(viewerApplication, currentProposalMatchId, candidateApplicationId, {
+    loadProfile: loadCurrentProfileFromServer,
+    loadMatch: loadMatchCandidateFromMatch,
+  });
 }
-async function loadRoundAndBestMatch(viewerApplication) {
+async function loadRoundAndBestMatch(viewerApplication, refreshProfile = false) {
   if (!viewerApplication?.id) {
     return {
       viewerApplication: null,
@@ -848,7 +871,7 @@ async function loadRoundAndBestMatch(viewerApplication) {
   let freshViewerApplication = viewerApplication;
 
   try {
-    const viewerSnap = await getDoc(doc(db, "twoweeksApplications", viewerApplication.id));
+    const viewerSnap = await getDoc(doc(getDashboardViewerDb(viewerApplication), "twoweeksApplications", viewerApplication.id));
     if (viewerSnap.exists()) {
       freshViewerApplication = mapDoc(viewerSnap);
     }
@@ -859,7 +882,7 @@ async function loadRoundAndBestMatch(viewerApplication) {
   // 보안상 고객 화면에서는 같은 회차의 전체 신청자 목록을 읽지 않는다.
   // 운영자가 생성한 match 문서의 candidatePreviews 또는 확정 후 개별 후보 문서만 사용한다.
   const allApplications = [];
-  const currentProposalMatch = await loadCurrentProposalCandidate(freshViewerApplication, allApplications);
+  const currentProposalMatch = await loadCurrentProposalCandidate(freshViewerApplication, refreshProfile);
   const latestMatch = currentProposalMatch || (await loadLatestMatchForApplication(freshViewerApplication, allApplications));
 
   return {
@@ -883,11 +906,37 @@ export async function sendDashboardLookupCode(phone) {
   try {
     // request callable 자체는 비로그인도 가능하지만, 현재 앱은 Firebase Auth 세션을
     // 먼저 준비해두어 App/사용자 단위 추적이 가능하도록 한다.
-    await ensureAuth();
+    const isQaPhone = isReservedTwoWeeksTestPhone(phoneNormalized);
+    if (!isQaPhone) await ensureAuth();
+    else if (typeof auth.authStateReady === "function") await auth.authStateReady();
 
-    const functions = getFunctions(undefined, "asia-northeast3");
-    const callable = httpsCallable(functions, "requestTwoWeeksDashboardOtp");
-    const result = await callable({ phone: phoneNormalized });
+    // The QA identity is signed into a separate Firebase app so it cannot
+    // accidentally replace the administrator's main login. For a reserved QA
+    // number, forward a signed and server-verifiable identity proof only.
+    let qaIdToken = "";
+    let lookupFunctions = getFunctions(undefined, "asia-northeast3");
+    let authMode = "main";
+    if (isQaPhone) {
+      const { auth: qaAuth } = getTwoWeeksQaServices();
+      if (typeof qaAuth.authStateReady === "function") await qaAuth.authStateReady();
+      const qaUser = qaAuth.currentUser;
+      if (qaUser?.uid === `twqa_${phoneNormalized}`) {
+        const result = await qaUser.getIdTokenResult();
+        if (result?.claims?.twoweeksQa === true &&
+            result?.claims?.twoweeksQaPhone === phoneNormalized) {
+          qaIdToken = await qaUser.getIdToken();
+          lookupFunctions = getTwoWeeksQaServices().functions;
+          authMode = "qa";
+        }
+      }
+      // Never sign in anonymously to the default auth for QA lookups. It is
+      // shared with CharmingSoup's administrator across tabs on this origin.
+      if (authMode === "main" && !auth.currentUser) {
+        return { ok: false, code: "QA_AUTH_REQUIRED", message: "관리자 로그인 상태에서 테스트 인증을 시작하거나, 승인된 QA 세션으로 접속해주세요." };
+      }
+    }
+    const callable = httpsCallable(lookupFunctions, "requestTwoWeeksDashboardOtp");
+    const result = await callable({ phone: phoneNormalized, ...(qaIdToken ? { qaIdToken } : {}) });
     const data = result?.data || {};
 
     return {
@@ -896,24 +945,30 @@ export async function sendDashboardLookupCode(phone) {
       challengeId: data?.challengeId || "",
       expiresAt: Number(data?.expiresAt || 0),
       testMode: data?.testMode === true,
+      authMode,
       sentAtClient: new Date().toISOString(),
     };
   } catch (error) {
     console.error("[TwoWeeksProposal] lookup code failed:", error?.code || error?.message || error);
 
     const rawMessage = String(error?.message || "");
-    const message =
-      rawMessage.includes("신청내역")
+    const errorCode = String(error?.code || "");
+    const isQaForbidden = isReservedTwoWeeksTestPhone(phoneNormalized) &&
+      (errorCode.includes("permission-denied") || rawMessage.includes("QA 계정") || rawMessage.includes("테스트 번호"));
+    const isThrottled = errorCode.includes("resource-exhausted") ||
+      rawMessage.includes("1분") || rawMessage.includes("횟수") || rawMessage.includes("너무 많");
+    const message = isQaForbidden
+      ? "테스트 번호는 관리자 로그인 또는 관리자 화면에서 승인한 QA 계정 인증이 필요해요. 테스트 가입을 시작한 브라우저에서 다시 확인해주세요."
+      : rawMessage.includes("신청내역")
         ? "신청내역을 확인할 수 없습니다."
-        : rawMessage.includes("1분")
-          ? "인증번호는 1분 후 다시 요청할 수 있습니다."
-          : rawMessage.includes("횟수") || rawMessage.includes("너무 많")
-            ? "인증번호 요청이 너무 많습니다. 잠시 후 다시 시도해주세요."
-            : "인증번호를 보내지 못했습니다. 잠시 후 다시 시도해주세요.";
-
+        : isThrottled
+          ? rawMessage.includes("1분")
+            ? "인증번호는 1분 후 다시 요청할 수 있습니다."
+            : "인증번호 요청 한도를 초과했어요. 잠시 후 다시 시도해주세요."
+          : "인증번호를 보내지 못했습니다. 잠시 후 다시 시도해주세요.";
     return {
       ok: false,
-      code: "SMS_OR_LOOKUP_FAILED",
+      code: isQaForbidden ? "QA_AUTH_REQUIRED" : isThrottled ? "RATE_LIMITED" : "SMS_OR_LOOKUP_FAILED",
       message,
     };
   }
@@ -924,6 +979,7 @@ export async function verifyDashboardLookupCode({
   code,
   challengeId,
   preferredApplicationId = "",
+  authMode = "main",
 }) {
   const phoneNormalized = normalizePhone(phone);
   const cleanCode = String(code || "").replace(/[^0-9]/g, "");
@@ -934,9 +990,12 @@ export async function verifyDashboardLookupCode({
   }
 
   try {
-    await ensureAuth();
-
-    const functions = getFunctions(undefined, "asia-northeast3");
+    const qaPhone = isReservedTwoWeeksTestPhone(phoneNormalized);
+    if (!qaPhone) await ensureAuth();
+    // Must verify using the same signed caller that requested the challenge.
+    const functions = qaPhone && authMode === "qa"
+      ? getTwoWeeksQaServices().functions
+      : getFunctions(undefined, "asia-northeast3");
     const callable = httpsCallable(functions, "verifyTwoWeeksDashboardOtp");
     const result = await callable({
       phone: phoneNormalized,
@@ -946,7 +1005,7 @@ export async function verifyDashboardLookupCode({
     });
     const data = result?.data || {};
 
-    if (!data?.applicationId || (data?.sessionAuthorized !== true && !data?.customToken)) {
+    if (!data?.applicationId || (data?.sessionAuthorized !== true && !data?.customToken && !data?.qaCustomToken)) {
       return {
         ok: false,
         code: "SESSION_CREATE_FAILED",
@@ -954,10 +1013,14 @@ export async function verifyDashboardLookupCode({
       };
     }
 
-    // 이전 배포 버전이 customToken을 반환해도 호환하고,
-    // 최신 버전은 현재 anonymous auth UID에 서버 세션만 연결한다.
-    if (data?.customToken) {
+    if (data.qaIsolated === true && data.qaCustomToken && qaPhone) {
+      await signInTwoWeeksQa(data.qaCustomToken, phoneNormalized);
+    } else if (data?.customToken && !qaPhone) {
+      // Legacy owner custom-token support for REAL members only.
       await signInWithCustomToken(auth, data.customToken);
+    } else if (data?.customToken && qaPhone) {
+      // Fail closed instead of replacing the administrator's default session.
+      throw new Error("테스트 계정 인증 방식이 오래되었습니다. 서버 배포 상태를 확인해주세요.");
     }
 
     return {
@@ -992,31 +1055,33 @@ export async function verifyDashboardLookupCode({
   }
 }
 
-async function loadOwnedApplicationById(applicationId = "") {
+async function loadOwnedApplicationById(applicationId = "", expectedQaPhone = "") {
   const cleanApplicationId = String(applicationId || "").trim();
-  if (!cleanApplicationId) {
-    throw new Error("신청 정보를 확인할 수 없습니다.");
+  if (!cleanApplicationId) throw new Error("신청 정보를 확인할 수 없습니다.");
+
+  const qaAuth = getTwoWeeksQaServices().auth;
+  if (typeof qaAuth.authStateReady === "function") await qaAuth.authStateReady();
+  const qaPhone = normalizePhone(expectedQaPhone);
+  const signedQaOwner = isReservedTwoWeeksTestPhone(qaPhone) &&
+    qaAuth.currentUser?.uid === `twqa_${qaPhone}`;
+  const viewerDb = signedQaOwner ? getTwoWeeksQaServices().db : db;
+
+  if (!signedQaOwner) {
+    if (typeof auth.authStateReady === "function") await auth.authStateReady();
+    if (!auth.currentUser) throw new Error("신청현황 인증 세션이 만료되었습니다.");
   }
-
-  if (typeof auth.authStateReady === "function") {
-    await auth.authStateReady();
+  // A QA session may access its own document, but never retry with the admin
+  // credentials if a Firestore permission check fails.
+  const snap = await getDoc(doc(viewerDb, "twoweeksApplications", cleanApplicationId));
+  if (!snap.exists()) throw new Error("신청 정보를 찾지 못했습니다.");
+  const application = mapDoc(snap);
+  if (signedQaOwner && String(application.uid || "") !== qaAuth.currentUser.uid) {
+    throw new Error("테스트 계정 인증과 신청서 소유자가 일치하지 않습니다.");
   }
-
-  if (!auth.currentUser) {
-    throw new Error("신청현황 인증 세션이 만료되었습니다.");
-  }
-
-  const applicationRef = doc(db, "twoweeksApplications", cleanApplicationId);
-  const snap = await getDoc(applicationRef);
-
-  if (!snap.exists()) {
-    throw new Error("신청 정보를 찾지 못했습니다.");
-  }
-
-  return mapDoc(snap);
+  return application;
 }
 
-export async function loadApplicationByAccessToken({ applicationId, token }) {
+export async function loadApplicationByAccessToken({ applicationId, token, refreshProfile = false }) {
   const cleanApplicationId = String(applicationId || "").trim();
   const cleanToken = String(token || "").trim();
 
@@ -1046,7 +1111,7 @@ export async function loadApplicationByAccessToken({ applicationId, token }) {
     }
 
     const viewerApplication = await loadOwnedApplicationById(data.applicationId);
-    return loadRoundAndBestMatch(viewerApplication);
+    return loadRoundAndBestMatch(viewerApplication, refreshProfile);
   } catch (error) {
     const code = String(error?.code || "");
     const message = String(error?.message || "");
@@ -1104,7 +1169,7 @@ export async function loadApplicationByVerifiedPhone(phone, options = {}) {
     throw new Error("신청현황 인증 세션이 만료되었습니다. 휴대폰 번호로 다시 인증해주세요.");
   }
 
-  const viewerApplication = await loadOwnedApplicationById(applicationId);
+  const viewerApplication = await loadOwnedApplicationById(applicationId, phone);
   const verifiedPhone = normalizePhone(phone);
   const applicationPhone = normalizePhone(
     viewerApplication?.basic?.phoneNormalized ||
@@ -1117,12 +1182,11 @@ export async function loadApplicationByVerifiedPhone(phone, options = {}) {
     throw new Error("인증된 연락처와 신청 정보가 일치하지 않습니다.");
   }
 
-  return loadRoundAndBestMatch(viewerApplication);
+  return loadRoundAndBestMatch(viewerApplication, options.refreshProfile === true);
 }
 
 
 export async function saveProposalResponse({ viewerApplication, candidateApplication, response, declineReason = null }) {
-  await ensureAuth();
   if (!viewerApplication?.id || !candidateApplication?.id || !viewerApplication?.currentProposal?.matchId) {
     throw new Error("응답을 저장할 현재 매칭 정보가 없습니다. 새로고침 후 다시 시도해주세요.");
   }
@@ -1136,7 +1200,10 @@ export async function saveProposalResponse({ viewerApplication, candidateApplica
 
   // 응답 기록과 보호된 신청서 상태 변경은 서버 트랜잭션에서 함께 처리합니다.
   // 기존 클라이언트의 'setDoc 성공 → updateDoc 권한 거부' 부분 저장을 방지합니다.
-  const functions = getFunctions(undefined, "asia-northeast3");
+  // The member-facing callable must use the signed-in applicant, not the
+  // default app (which can be logged in as the CharmingSoup administrator).
+  // In particular, the isolated TEST_OTP member is twqa_<phone>.
+  const functions = await getFeedbackViewerFunctions(viewerApplication);
   const submit = httpsCallable(functions, "respondTwoWeeksProposal");
   const matchId = viewerApplication.currentProposal.matchId;
   const payload = {
@@ -1161,10 +1228,11 @@ export async function saveProposalResponse({ viewerApplication, candidateApplica
 
   let mutualAcceptedNotification = null;
   let declineNotification = null;
-  if (response === "declined") {
-    // 기존 서버의 거절 사유 기록·상대 알림·관리자 기록 절차를 그대로 사용합니다.
+  if (response === "declined" && !result.independentDecision) {
+    // 구 정책 매칭은 기존 즉시 종료 알림을 유지합니다. 신규 매칭은 양측 응답 후 서버에서 안내합니다.
     declineNotification = await notifyProposalDeclined({
       matchId,
+      viewerApplication,
       declinedByApplicationId: viewerApplication.id,
       declineReason: { code: normalizedDeclineReason.code, text: normalizedDeclineReason.text || "" },
     });
@@ -1174,6 +1242,7 @@ export async function saveProposalResponse({ viewerApplication, candidateApplica
     // 발송 실패가 이미 저장된 수락 응답을 취소하지는 않습니다.
     mutualAcceptedNotification = await notifyMutualAcceptedSchedule({
       matchId,
+      viewerApplication,
       viewerApplicationId: viewerApplication.id,
     });
   }
@@ -1196,66 +1265,10 @@ function formatMeetingPlaceText(placeChoice = {}) {
   return [placeChoice.area, placeChoice.cafeName || placeChoice.placeName].filter(Boolean).join(" / ") || "-";
 }
 
-function buildAutoFinalMeeting({ finalChoice = {}, timeChoice = {}, placeChoice = {}, selectedByApplicationId = "" }) {
-  const confirmedAtClient = new Date().toISOString();
-
-  return {
-    ...finalChoice,
-    ...timeChoice,
-    ...placeChoice,
-    timeChoice,
-    placeChoice,
-    finalTimeChoice: timeChoice,
-    finalPlaceChoice: placeChoice,
-    placeName: placeChoice.cafeName || placeChoice.placeName || "",
-    address: placeChoice.address || "",
-    mapUrl: placeChoice.cafeMapUrl || placeChoice.mapUrl || "",
-    cafeMapUrl: placeChoice.cafeMapUrl || placeChoice.mapUrl || "",
-    memo: "카페에서 60분 정도 가볍게 대화해주세요.",
-    paymentNote: "음료 등 개인 주문 비용은 각자 부담입니다.",
-    meetingGuide: "만남 전 한마디에 복장이나 기다리는 위치를 남겨두면 서로를 찾기 쉽습니다.",
-    selectedByApplicationId,
-    confirmedAtClient,
-    confirmedBy: "auto",
-  };
-}
-
 function truncateText(value = "", max = 80) {
   const clean = String(value || "").replace(/\s+/g, " ").trim();
   if (!clean) return "";
   return clean.length > max ? `${clean.slice(0, max)}...` : clean;
-}
-
-function buildCounterpartNoteLine(note = "") {
-  const preview = truncateText(note, 80);
-  return preview ? `상대 한마디: ${preview}` : "상대 한마디는 아직 없습니다.";
-}
-
-function buildFinalMeetingSmsLines(finalMeeting = {}, options = {}) {
-  const timeText = formatMeetingTimeText(finalMeeting.finalTimeChoice || finalMeeting.timeChoice || finalMeeting);
-  const placeText = formatMeetingPlaceText(finalMeeting.finalPlaceChoice || finalMeeting.placeChoice || finalMeeting);
-
-  return [
-    `일시: ${timeText}`,
-    `장소: ${placeText}`,
-    finalMeeting.mapUrl ? `지도: ${finalMeeting.mapUrl}` : "",
-    buildCounterpartNoteLine(options.counterpartNote),
-    "상대 사진과 자세한 안내는 신청현황에서 확인해주세요.",
-    "개인 주문 비용은 각자 부담입니다.",
-  ].filter(Boolean);
-}
-
-function buildMeetingReadySmsLines(finalMeeting = {}) {
-  const timeText = formatMeetingTimeText(finalMeeting.finalTimeChoice || finalMeeting.timeChoice || finalMeeting);
-  const placeText = formatMeetingPlaceText(finalMeeting.finalPlaceChoice || finalMeeting.placeChoice || finalMeeting);
-
-  return [
-    `일시: ${timeText}`,
-    `장소: ${placeText}`,
-    finalMeeting.mapUrl ? `지도: ${finalMeeting.mapUrl}` : "",
-    "신청현황에서 상대 프로필을 확인하고 참석 확인을 눌러주세요.",
-    "복장이나 기다리는 위치는 만남 전 한마디에 남겨주세요.",
-  ].filter(Boolean);
 }
 
 function getApplicationDisplayName(application = {}) {
@@ -1263,366 +1276,96 @@ function getApplicationDisplayName(application = {}) {
   return basic.nickname || basic.name || "상대";
 }
 
-function normalizeTimeChoices(value = []) {
-  return Array.isArray(value)
-    ? value
-        .filter((item) => item?.id)
-        .slice(0, 3)
-        .map((item) => ({
-          id: item.id,
-          dateKey: item.dateKey || "",
-          dateLabel: item.dateLabel || "",
-          dayLabel: item.dayLabel || "",
-          timeSlotKey: item.timeSlotKey || "",
-          timeLabel: item.timeLabel || "",
-          startAtClient: item.startAtClient || "",
-        }))
-    : [];
-}
-
-function normalizePlaceChoices(value = []) {
-  return Array.isArray(value)
-    ? value
-        .filter((item) => item?.placeId || item?.cafeId || item?.id)
-        .slice(0, 3)
-        .map((item) => ({
-          id: item.placeId || item.cafeId || item.id,
-          placeId: item.placeId || item.cafeId || item.id,
-          area: item.area || "",
-          cafeId: item.cafeId || item.placeId || item.id || "",
-          cafeName: item.cafeName || item.name || "",
-          cafeStation: item.cafeStation || item.station || "",
-          cafeRatingLabel: item.cafeRatingLabel || item.ratingLabel || "",
-          cafeReason: item.cafeReason || item.reason || "",
-          cafeMapQuery: item.cafeMapQuery || item.mapQuery || "",
-          cafeMapUrl: item.cafeMapUrl || item.mapUrl || "",
-        }))
-    : [];
-}
-
-function combineFinalChoice(timeChoice = {}, placeChoice = {}, selectedByApplicationId = "") {
-  return {
-    id: `${timeChoice.id || "time"}_${placeChoice.placeId || placeChoice.cafeId || placeChoice.id || "place"}`,
-    ...timeChoice,
-    area: placeChoice.area || "",
-    placeId: placeChoice.placeId || placeChoice.cafeId || placeChoice.id || "",
-    cafeId: placeChoice.cafeId || placeChoice.placeId || placeChoice.id || "",
-    cafeName: placeChoice.cafeName || "",
-    cafeStation: placeChoice.cafeStation || "",
-    cafeRatingLabel: placeChoice.cafeRatingLabel || "",
-    cafeReason: placeChoice.cafeReason || "",
-    cafeMapQuery: placeChoice.cafeMapQuery || "",
-    cafeMapUrl: placeChoice.cafeMapUrl || "",
-    timeChoice,
-    placeChoice,
-    selectedByApplicationId,
-    selectedAtClient: new Date().toISOString(),
-  };
-}
-
-export async function saveScheduleChoices({
-  viewerApplication,
-  candidateApplication,
-  choices = [],
-}) {
-  await ensureAuth();
-
-  if (!viewerApplication?.id || !candidateApplication?.id) {
-    throw new Error("일정 선택 정보를 확인할 수 없습니다.");
+async function submitScheduleSelection(viewerApplication, candidateApplication, selection) {
+  if (!viewerApplication?.id || !candidateApplication?.id || !viewerApplication.currentProposal?.matchId) {
+    throw new Error("일정 선택 정보를 확인할 수 없습니다. 신청현황을 새로고침해주세요.");
   }
-
-  const matchId = viewerApplication?.currentProposal?.matchId || "";
-  if (!matchId) throw new Error("매칭 정보를 찾지 못했습니다.");
-
-  const source = Array.isArray(choices)
-    ? {
-        timeChoices: choices,
-        placeChoices: choices,
-      }
-    : choices || {};
-
-  const cleanTimeChoices = normalizeTimeChoices(source.timeChoices || source.times || []);
-  const cleanPlaceChoices = normalizePlaceChoices(source.placeChoices || source.places || []);
-
-  if (cleanTimeChoices.length !== 3 || cleanPlaceChoices.length !== 3) {
-    throw new Error("일시 후보 3개와 장소 후보 3개를 선택해주세요.");
-  }
-
-  const matchRef = doc(db, "twoweeksMatches", matchId);
-  const existingMatch = await getMatchDoc(matchId);
-
-  if (existingMatch?.schedule?.firstSelectorApplicationId && existingMatch.schedule.firstSelectorApplicationId !== viewerApplication.id) {
-    throw new Error("상대가 먼저 후보를 선택했습니다. 상대가 제안한 일시/장소 중 1개씩 선택해주세요.");
-  }
-
-  const counterpartDueAtClient = addDaysClient(SCHEDULE_DUE_DAYS);
-
-  await setDoc(
-    matchRef,
-    {
-      status: "mutualAccepted",
-      scheduleStatus: "waiting_counterpart",
-      schedule: {
-        status: "waiting_counterpart",
-        firstSelectorApplicationId: viewerApplication.id,
-        counterpartApplicationId: candidateApplication.id,
-        timeChoices: cleanTimeChoices,
-        placeChoices: cleanPlaceChoices,
-        firstChoices: cleanTimeChoices,
-        firstSelectedAt: serverTimestamp(),
-        firstSelectedAtClient: new Date().toISOString(),
-        counterpartDueDays: SCHEDULE_DUE_DAYS,
-        counterpartDueAtClient,
-      },
-      updatedAt: serverTimestamp(),
-    },
-    { merge: true }
-  );
-
-  await sendEventSms(candidateApplication, "일정 후보 도착", [
-    "상대가 일시 3개와 장소 3개를 선택했습니다.",
-    "2일 내 일시 1개와 장소 1개를 선택해주세요.",
-  ]);
-
-  return {
-    matchId,
-    timeChoices: cleanTimeChoices,
-    placeChoices: cleanPlaceChoices,
-  };
-}
-
-export async function saveScheduleFinalChoice({
-  viewerApplication,
-  candidateApplication,
-  choice,
-}) {
-  await ensureAuth();
-
-  if (!viewerApplication?.id || !candidateApplication?.id) {
-    throw new Error("일정 선택 정보를 확인할 수 없습니다.");
-  }
-
-  const matchId = viewerApplication?.currentProposal?.matchId || "";
-  if (!matchId) throw new Error("매칭 정보를 찾지 못했습니다.");
-
-  const timeChoice = choice?.timeChoice || choice?.time || null;
-  const placeChoice = choice?.placeChoice || choice?.place || null;
-
-  if (!timeChoice?.id) {
-    throw new Error("확정할 일시를 선택해주세요.");
-  }
-
-  if (!(placeChoice?.placeId || placeChoice?.cafeId || placeChoice?.id)) {
-    throw new Error("확정할 장소를 선택해주세요.");
-  }
-
-  const cleanTimeChoice = normalizeTimeChoices([timeChoice])[0];
-  const cleanPlaceChoice = normalizePlaceChoices([placeChoice])[0];
-  const finalChoice = combineFinalChoice(cleanTimeChoice, cleanPlaceChoice, viewerApplication.id);
-  const finalMeeting = buildAutoFinalMeeting({
-    finalChoice,
-    timeChoice: cleanTimeChoice,
-    placeChoice: cleanPlaceChoice,
-    selectedByApplicationId: viewerApplication.id,
+  // Scheduling follows the same applicant-auth boundary as acceptance.
+  const functions = await getFeedbackViewerFunctions(viewerApplication);
+  const submit = httpsCallable(functions, "submitTwoWeeksSchedule");
+  const result = await submit({
+    ...selection,
+    matchId: viewerApplication.currentProposal.matchId,
+    viewerApplicationId: viewerApplication.id,
+    candidateApplicationId: candidateApplication.id,
   });
-
-  const matchRef = doc(db, "twoweeksMatches", matchId);
-  const matchSnap = await getDoc(matchRef);
-  const matchData = matchSnap.exists() ? { id: matchSnap.id, ...matchSnap.data() } : {};
-  const hadPreviousNote = Boolean(matchData?.preMeetingNotes?.[viewerApplication.id]?.note);
-
-  await setDoc(
-    matchRef,
-    {
-      status: "confirmed",
-      scheduleStatus: "confirmed",
-      photoRevealStatus: "revealed",
-      finalMeeting,
-      schedule: {
-        status: "confirmed",
-        finalTimeChoice: cleanTimeChoice,
-        finalPlaceChoice: cleanPlaceChoice,
-        finalChoice,
-        selectedChoice: finalChoice,
-        finalMeeting,
-        finalSelectedAt: serverTimestamp(),
-        finalSelectedAtClient: finalChoice.selectedAtClient,
-        confirmedAt: serverTimestamp(),
-        confirmedAtClient: finalMeeting.confirmedAtClient,
-        confirmedBy: "auto",
-      },
-      updatedAt: serverTimestamp(),
-    },
-    { merge: true }
-  );
-
-  const applicationPatch = {
-    matchingStatus: "confirmed",
-    photoRevealStatus: "revealed",
-    "currentProposal.photoRevealStatus": "revealed",
-    "schedule.status": "confirmed",
-    "schedule.finalMeeting": finalMeeting,
-    "schedule.confirmedAt": serverTimestamp(),
-    "schedule.confirmedAtClient": finalMeeting.confirmedAtClient,
-    updatedAt: serverTimestamp(),
-  };
-
-  await updateDoc(doc(db, "twoweeksApplications", viewerApplication.id), applicationPatch).catch(() => {});
-  await updateDoc(doc(db, "twoweeksApplications", candidateApplication.id), applicationPatch).catch(() => {});
-
-  const smsResults = {
-    viewer: await sendEventSms(viewerApplication, "일시와 장소 안내", buildMeetingReadySmsLines(finalMeeting)),
-    candidate: await sendEventSms(candidateApplication, "일시와 장소 안내", buildMeetingReadySmsLines(finalMeeting)),
-  };
-
-  await setDoc(
-    matchRef,
-    {
-      meetingReadySms: smsResults,
-      meetingReadySmsUpdatedAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    },
-    { merge: true }
-  ).catch(() => {});
-
-  return {
-    matchId,
-    choice: finalChoice,
-    timeChoice: cleanTimeChoice,
-    placeChoice: cleanPlaceChoice,
-    finalMeeting,
-    smsResults,
-  };
+  if (!result?.data?.ok) throw new Error("일정 저장 결과를 확인하지 못했습니다.");
+  return result.data;
 }
 
-export async function saveMeetingAttendance({
-  viewerApplication,
-  candidateApplication,
-  status = "attending",
-}) {
-  await ensureAuth();
+export async function saveScheduleChoices({ viewerApplication, candidateApplication, choices = [] }) {
+  const source = Array.isArray(choices) ? { timeChoices: choices, placeChoices: choices } : choices || {};
+  const result = await submitScheduleSelection(viewerApplication, candidateApplication, {
+    mode: "first",
+    consentedCourseIds:(source.placeChoices||[]).filter(p=>p.kind==="course").map(p=>p.id),
+    timeIds: (source.timeChoices || source.times || []).map((item) => item.id),
+    placeIds: (source.placeChoices || source.places || []).map((item) => item.cafeId || item.placeId || item.id),
+  });
+  return result;
+}
 
-  if (!viewerApplication?.id || !candidateApplication?.id) {
-    throw new Error("참석 확인을 저장할 매칭 정보를 확인할 수 없습니다.");
+export async function saveScheduleFinalChoice({ viewerApplication, candidateApplication, choice }) {
+  const time = choice?.timeChoice || choice?.time;
+  const place = choice?.placeChoice || choice?.place;
+  const result = await submitScheduleSelection(viewerApplication, candidateApplication, {
+    mode: "final", consentedCourseIds:place?.kind==="course"?[place.id]:[], timeId: time?.id || "", placeId: place?.cafeId || place?.placeId || place?.id || "",
+  });
+  return result;
+}
+
+async function recordOwnMeetingState({ matchRef, viewerDb = db, viewerApplication, candidateApplication, field, summaryField, completeStatus, payload, requireMeetingDay = false }) {
+  return runTransaction(viewerDb, async (transaction) => {
+    const snap = await transaction.get(matchRef);
+    const matchData = snap.exists() ? { id: snap.id, ...snap.data() } : {};
+    if (matchData.status !== "confirmed" || !isSamePairMatch(matchData, viewerApplication.id, candidateApplication.id)) {
+      throw new Error("현재 확정된 만남에서만 참석·도착 확인을 할 수 있습니다.");
+    }
+    if (requireMeetingDay) assertMeetingDay(matchData);
+    const existing = matchData[field] || {};
+    const desired = typeof payload === "function" ? payload(matchData) : payload;
+    const alreadyConfirmed = existing[viewerApplication.id]?.status === desired.status;
+    const record = alreadyConfirmed ? existing[viewerApplication.id] : desired;
+    const next = { ...existing, [viewerApplication.id]: record };
+    const complete = next[viewerApplication.id]?.status === record.status && next[candidateApplication.id]?.status === record.status;
+    if (alreadyConfirmed) return { matchData, record, complete, alreadyConfirmed: true };
+    transaction.update(matchRef, {
+      [`${field}.${viewerApplication.id}`]: record,
+      [summaryField]: complete ? completeStatus : "waiting_counterpart",
+      updatedAt: serverTimestamp(),
+    });
+    return { matchData, record, complete, alreadyConfirmed: false };
+  });
+}
+
+export async function reportMeetingSupportIssue({viewerApplication, issueType}) {
+  const matchId = viewerApplication?.currentProposal?.matchId;
+  if (!matchId || !viewerApplication?.id) throw new Error("매칭 정보를 확인하지 못했습니다.");
+  const callable = httpsCallable(await getFeedbackViewerFunctions(viewerApplication), "reportTwoWeeksMeetingIssue");
+  try {
+    const response = await callable({matchId, reporterApplicationId:viewerApplication.id, issueType});
+    return response?.data || {};
+  } catch(error) {
+    throw new Error(String(error?.details?.message || error?.message || "요청 접수에 실패했어요.").replace(/^FirebaseError:\s*/i, ""));
   }
+}
 
+// 현장 원터치 알림: 문구·대상·발송 제한은 서버에서 확정합니다.
+export async function sendMeetingQuickMessage({viewerApplication, type}) {
   const matchId = viewerApplication?.currentProposal?.matchId || "";
-  if (!matchId) throw new Error("매칭 정보를 찾지 못했습니다.");
-
-  const cleanStatus = status === "attending" ? "attending" : "attending";
-  const payload = {
-    applicationId: viewerApplication.id,
-    displayName: getApplicationDisplayName(viewerApplication),
-    status: cleanStatus,
-    updatedAtClient: new Date().toISOString(),
-  };
-
-  const matchRef = doc(db, "twoweeksMatches", matchId);
-  const matchSnap = await getDoc(matchRef);
-  const matchData = matchSnap.exists() ? { id: matchSnap.id, ...matchSnap.data() } : {};
-  const existingAttendance = matchData?.meetingAttendance || {};
-  const nextAttendance = {
-    ...existingAttendance,
-    [viewerApplication.id]: payload,
-  };
-
-  const viewerConfirmed = nextAttendance?.[viewerApplication.id]?.status === "attending";
-  const counterpartConfirmed = nextAttendance?.[candidateApplication.id]?.status === "attending";
-  const bothConfirmed = viewerConfirmed && counterpartConfirmed;
-  const finalMeeting = matchData?.finalMeeting || matchData?.schedule?.finalMeeting || viewerApplication?.schedule?.finalMeeting || {};
-
-  await setDoc(
-    matchRef,
-    {
-      meetingAttendance: {
-        [viewerApplication.id]: payload,
-      },
-      attendanceStatus: bothConfirmed ? "both_confirmed" : "waiting_counterpart",
-      updatedAt: serverTimestamp(),
-    },
-    { merge: true }
-  );
-
-  await updateDoc(doc(db, "twoweeksApplications", viewerApplication.id), {
-    "schedule.attendanceStatus": cleanStatus,
-    "schedule.attendanceConfirmedAt": serverTimestamp(),
-    "schedule.attendanceConfirmedAtClient": payload.updatedAtClient,
-    updatedAt: serverTimestamp(),
-  }).catch(() => {});
-
-  const selfResult = await sendEventSms(viewerApplication, "만남 확정 완료", [
-    bothConfirmed
-      ? "상대방도 확정했습니다. 최종 만남 안내를 보내드립니다."
-      : "상대방도 확정하면 최종 만남 안내가 발송됩니다.",
-    "복장이나 기다리는 위치는 만남 전 한마디에 남겨주세요.",
-  ]);
-
-  const counterpartResult = await sendEventSms(candidateApplication, "상대방 만남 확정", [
-    `${payload.displayName}님이 만남을 확정했습니다.`,
-    bothConfirmed
-      ? "양쪽 모두 확정했습니다. 최종 만남 안내를 보내드립니다."
-      : "신청현황에서 참석 확인을 눌러주세요.",
-  ]);
-
-  let finalGuideSms = null;
-
-  if (bothConfirmed && !matchData?.finalAttendanceGuideSms?.sentAtClient) {
-    const preMeetingNotes = matchData?.preMeetingNotes || {};
-
-    finalGuideSms = {
-      viewer: await sendEventSms(
-        viewerApplication,
-        "최종 만남 안내",
-        buildFinalMeetingSmsLines(finalMeeting, {
-          counterpartNote: preMeetingNotes?.[candidateApplication.id]?.note || "",
-        })
-      ),
-      candidate: await sendEventSms(
-        candidateApplication,
-        "최종 만남 안내",
-        buildFinalMeetingSmsLines(finalMeeting, {
-          counterpartNote: preMeetingNotes?.[viewerApplication.id]?.note || "",
-        })
-      ),
-      sentAtClient: new Date().toISOString(),
-    };
+  if (!viewerApplication?.id || !matchId) throw new Error("현재 만남을 확인할 수 없습니다.");
+  const callable = httpsCallable(await getFeedbackViewerFunctions(viewerApplication), "sendTwoWeeksMeetingQuickMessage");
+  try {
+    const response = await callable({matchId, reporterApplicationId: viewerApplication.id, type});
+    return response?.data || {};
+  } catch (error) {
+    throw new Error(String(error?.details?.message || error?.message || "상대방에게 안내하지 못했어요.").replace(/^FirebaseError:\s*/i, ""));
   }
-
-  await setDoc(
-    matchRef,
-    {
-      meetingAttendanceSms: {
-        [viewerApplication.id]: {
-          self: selfResult,
-          counterpart: counterpartResult,
-          sentAtClient: new Date().toISOString(),
-        },
-      },
-      ...(finalGuideSms
-        ? {
-            finalAttendanceGuideSms: finalGuideSms,
-          }
-        : {}),
-      updatedAt: serverTimestamp(),
-    },
-    { merge: true }
-  ).catch(() => {});
-
-  return {
-    matchId,
-    attendance: payload,
-    bothConfirmed,
-    smsResult: counterpartResult,
-    selfSmsResult: selfResult,
-    finalGuideSms,
-  };
 }
 
 export async function sendMissingArrivalAlert({
   viewerApplication,
   candidateApplication,
 }) {
-  await ensureAuth();
 
   if (!viewerApplication?.id || !candidateApplication?.id) {
     throw new Error("도착 확인 요청에 필요한 만남 정보를 확인할 수 없습니다.");
@@ -1632,7 +1375,7 @@ export async function sendMissingArrivalAlert({
   if (!matchId) throw new Error("매칭 정보를 찾지 못했습니다.");
 
   try {
-    const functions = getFunctions(undefined, "asia-northeast3");
+    const functions = await getFeedbackViewerFunctions(viewerApplication);
     const callable = httpsCallable(functions, "sendTwoWeeksMissingArrivalAlert");
     const result = await callable({
       matchId,
@@ -1658,7 +1401,7 @@ export async function saveMeetingArrival({
   candidateApplication,
   status = "arrived",
 }) {
-  await ensureAuth();
+  const { db: viewerDb, functions: viewerFunctions } = await getMemberServices(viewerApplication);
 
   if (!viewerApplication?.id || !candidateApplication?.id) {
     throw new Error("도착 확인을 저장할 매칭 정보를 확인할 수 없습니다.");
@@ -1668,67 +1411,28 @@ export async function saveMeetingArrival({
   if (!matchId) throw new Error("매칭 정보를 찾지 못했습니다.");
 
   const arrivedAtClient = new Date().toISOString();
-  const matchRef = doc(db, "twoweeksMatches", matchId);
-  const matchSnap = await getDoc(matchRef);
-  const matchData = matchSnap.exists() ? { id: matchSnap.id, ...matchSnap.data() } : {};
-  assertMeetingDay(matchData);
-  const preMeetingNotes = matchData?.preMeetingNotes || {};
-  const myPreMeetingNote = preMeetingNotes?.[viewerApplication.id]?.note || "";
-  const existingArrival = matchData?.meetingArrival || {};
-  const existingMyArrival = existingArrival?.[viewerApplication.id] || null;
-
-  if (existingMyArrival?.status === "arrived") {
-    return {
-      matchId,
-      arrival: existingMyArrival,
-      bothArrived:
-        existingArrival?.[candidateApplication.id]?.status === "arrived",
-      alreadyConfirmed: true,
-    };
-  }
-
-  const payload = {
-    applicationId: viewerApplication.id,
-    displayName: getApplicationDisplayName(viewerApplication),
-    status: status === "arrived" ? "arrived" : "arrived",
-    preMeetingNoteSnapshot: truncateText(myPreMeetingNote, 120),
-    arrivedAtClient,
-    updatedAtClient: arrivedAtClient,
-  };
-
-  const nextArrival = {
-    ...existingArrival,
-    [viewerApplication.id]: payload,
-  };
-
-  const viewerArrived = nextArrival?.[viewerApplication.id]?.status === "arrived";
-  const counterpartArrived = nextArrival?.[candidateApplication.id]?.status === "arrived";
-  const bothArrived = viewerArrived && counterpartArrived;
-
-  await setDoc(
-    matchRef,
-    {
-      meetingArrival: {
-        [viewerApplication.id]: payload,
-      },
-      arrivalStatus: bothArrived ? "both_arrived" : "waiting_counterpart",
-      updatedAt: serverTimestamp(),
+  const matchRef = doc(viewerDb, "twoweeksMatches", matchId);
+  const { record: payload, complete: bothArrived, alreadyConfirmed } = await recordOwnMeetingState({
+    matchRef, viewerDb, viewerApplication, candidateApplication, field: "meetingArrival", summaryField: "arrivalStatus", completeStatus: "both_arrived", requireMeetingDay: true,
+    payload: (matchData) => {
+      if (!matchData.meetingProofs?.[viewerApplication.id]?.photo?.url) {
+        throw new Error("현장사진 등록이 완료된 뒤 도착을 알릴 수 있습니다.");
+      }
+      return {
+      applicationId: viewerApplication.id,
+      displayName: getApplicationDisplayName(viewerApplication),
+      status: "arrived",
+      preMeetingNoteSnapshot: truncateText(matchData.preMeetingNotes?.[viewerApplication.id]?.note || "", 120),
+      arrivedAtClient, updatedAtClient: arrivedAtClient,
+      };
     },
-    { merge: true }
-  );
-
-  await updateDoc(doc(db, "twoweeksApplications", viewerApplication.id), {
-    "schedule.arrivalStatus": "arrived",
-    "schedule.arrivedAt": serverTimestamp(),
-    "schedule.arrivedAtClient": arrivedAtClient,
-    updatedAt: serverTimestamp(),
-  }).catch(() => {});
+  });
+  if (alreadyConfirmed) return { matchId, arrival: payload, bothArrived, alreadyConfirmed: true };
 
   let counterpartResult = { status: "skipped", reason: "NOT_SENT" };
 
   try {
-    const functions = getFunctions(undefined, "asia-northeast3");
-    const callable = httpsCallable(functions, "sendTwoWeeksArrivalConfirmation");
+    const callable = httpsCallable(viewerFunctions, "sendTwoWeeksArrivalConfirmation");
     const result = await callable({
       matchId,
       reporterApplicationId: viewerApplication.id,
@@ -1759,7 +1463,8 @@ export async function saveMeetingProofPhoto({
   file,
   onProgress,
 }) {
-  await ensureAuth();
+  const member = await getMemberServices(viewerApplication);
+  const viewerDb = member.db;
 
   if (!viewerApplication?.id || !candidateApplication?.id) {
     throw new Error("현장 인증을 저장할 매칭 정보를 확인할 수 없습니다.");
@@ -1769,8 +1474,8 @@ export async function saveMeetingProofPhoto({
     throw new Error("업로드할 현장 사진을 선택해주세요.");
   }
 
-  if (!String(file.type || "").startsWith("image/")) {
-    throw new Error("이미지 파일만 업로드할 수 있습니다.");
+  if (!["image/jpeg", "image/png", "image/webp"].includes(String(file.type || ""))) {
+    throw new Error("JPG, PNG, WEBP 사진만 등록할 수 있습니다.");
   }
 
   if (Number(file.size || 0) > 10 * 1024 * 1024) {
@@ -1780,12 +1485,16 @@ export async function saveMeetingProofPhoto({
   const matchId = viewerApplication?.currentProposal?.matchId || "";
   if (!matchId) throw new Error("매칭 정보를 찾지 못했습니다.");
 
-  const matchRef = doc(db, "twoweeksMatches", matchId);
+  const matchRef = doc(viewerDb, "twoweeksMatches", matchId);
   const matchSnap = await getDoc(matchRef);
   const matchData = matchSnap.exists() ? { id: matchSnap.id, ...matchSnap.data() } : {};
+  if (matchData.status !== "confirmed" || !isSamePairMatch(matchData, viewerApplication.id, candidateApplication.id)) {
+    throw new Error("확정된 현재 만남의 현장사진만 등록할 수 있습니다.");
+  }
   assertMeetingDay(matchData);
 
   const uploadedFile = await uploadMeetingProofFile({
+    member,
     viewerApplication,
     matchId,
     file,
@@ -1804,24 +1513,29 @@ export async function saveMeetingProofPhoto({
     uploadedAtClient,
   };
 
-  await setDoc(
-    matchRef,
-    {
-      meetingProofs: {
-        [viewerApplication.id]: proofPayload,
-      },
+  // 업로드 도중 취소·만남 변경이 발생했다면 이전 매칭에 증빙을 기록하지 않습니다.
+  // 파일만 고아 객체로 남는 경우는 있어도 종료 매칭의 문서가 변경되지는 않습니다.
+  await runTransaction(viewerDb, async (transaction) => {
+    const freshSnap = await transaction.get(matchRef);
+    const freshMatch = freshSnap.exists() ? {id: freshSnap.id, ...freshSnap.data()} : {};
+    if (freshMatch.status !== "confirmed" ||
+        !isSamePairMatch(freshMatch, viewerApplication.id, candidateApplication.id)) {
+      throw new Error("업로드 중 만남 상태가 변경됐습니다. 신청현황을 다시 확인해주세요.");
+    }
+    assertMeetingDay(freshMatch);
+    // 변경 전 자리 사진은 분쟁 확인용으로 최대 3개까지 변경 이력을 보존합니다.
+    const oldProof = freshMatch.meetingProofs?.[viewerApplication.id] || {};
+    const previousPhotos = Array.isArray(oldProof.previousPhotos) ? oldProof.previousPhotos : [];
+    const snapshots = oldProof.photo?.path ? [...previousPhotos, {
+      photo: oldProof.photo,
+      uploadedAtClient: oldProof.uploadedAtClient || "",
+    }].slice(-3) : previousPhotos;
+    transaction.update(matchRef, {
+      [`meetingProofs.${viewerApplication.id}`]: {...proofPayload, previousPhotos: snapshots},
       noShowEvidenceStatus: "proof_uploaded",
       updatedAt: serverTimestamp(),
-    },
-    { merge: true }
-  );
-
-  await updateDoc(doc(db, "twoweeksApplications", viewerApplication.id), {
-    "schedule.meetingProof": proofPayload,
-    "schedule.meetingProofUploadedAt": serverTimestamp(),
-    "schedule.meetingProofUploadedAtClient": uploadedAtClient,
-    updatedAt: serverTimestamp(),
-  }).catch(() => {});
+    });
+  });
 
   return {
     matchId,
@@ -1835,7 +1549,7 @@ export async function savePreMeetingNote({
   candidateApplication,
   note = "",
 }) {
-  await ensureAuth();
+  const { db: viewerDb } = await getMemberServices(viewerApplication);
 
   if (!viewerApplication?.id || !candidateApplication?.id) {
     throw new Error("만남 전 한마디를 저장할 매칭 정보를 확인할 수 없습니다.");
@@ -1857,23 +1571,27 @@ export async function savePreMeetingNote({
     updatedAtClient: new Date().toISOString(),
   };
 
-  const matchRef = doc(db, "twoweeksMatches", matchId);
-  const matchSnap = await getDoc(matchRef);
-  const matchData = matchSnap.exists() ? { id: matchSnap.id, ...matchSnap.data() } : {};
-  const hadPreviousNote = Boolean(matchData?.preMeetingNotes?.[viewerApplication.id]?.note);
-
-  await setDoc(
-    matchRef,
-    {
-      preMeetingNotes: {
-        [viewerApplication.id]: notePayload,
-      },
+  const matchRef = doc(viewerDb, "twoweeksMatches", matchId);
+  const saved = await runTransaction(viewerDb, async (transaction) => {
+    const snap = await transaction.get(matchRef);
+    const matchData = snap.exists() ? {id: snap.id, ...snap.data()} : {};
+    if (matchData.status !== "confirmed" ||
+        !isSamePairMatch(matchData, viewerApplication.id, candidateApplication.id)) {
+      throw new Error("확정된 현재 만남에서만 한마디를 전달할 수 있습니다.");
+    }
+    const previous = matchData.preMeetingNotes?.[viewerApplication.id] || {};
+    if (String(previous.note || "").trim() === cleanNote) return {unchanged: true, previous};
+    transaction.update(matchRef, {
+      [`preMeetingNotes.${viewerApplication.id}`]: notePayload,
       updatedAt: serverTimestamp(),
-    },
-    { merge: true }
-  );
+    });
+    return {unchanged: false, hadPreviousNote: Boolean(previous.note)};
+  });
+  if (saved.unchanged) {
+    return {matchId, note: saved.previous, unchanged: true, smsResult: {status: "skipped", reason: "UNCHANGED"}};
+  }
 
-  await updateDoc(doc(db, "twoweeksApplications", viewerApplication.id), {
+  await updateDoc(doc(viewerDb, "twoweeksApplications", viewerApplication.id), {
     "schedule.preMeetingNote": cleanNote,
     "schedule.preMeetingNoteUpdatedAt": serverTimestamp(),
     "schedule.preMeetingNoteUpdatedAtClient": notePayload.updatedAtClient,
@@ -1882,7 +1600,7 @@ export async function savePreMeetingNote({
 
   const counterpartResult = await sendEventSms(
     candidateApplication,
-    hadPreviousNote ? "만남 전 한마디 수정" : "만남 전 한마디 안내",
+    saved.hadPreviousNote ? "만남 전 한마디 수정" : "만남 전 한마디 안내",
     [
       `${notePayload.displayName}님: ${truncateText(cleanNote, 100)}`,
       "복장이나 대기 위치가 바뀐 경우일 수 있습니다.",
@@ -1924,24 +1642,27 @@ function buildFileMeta(downloadURL, storagePath, file, extra = {}) {
   };
 }
 
-async function uploadProfileImageFileWithBlurredPreview({ application, file, index, onProgress }) {
+async function uploadProfileImageFileWithBlurredPreview({ application, file, index, onProgress, member }) {
   // 제안 단계부터 선명한 사진을 공개하므로 별도 블러 파일을 생성하지 않는다.
   return uploadRawProfilePhotoFile({
     application,
     file,
     index,
     onProgress,
+    member,
   });
 }
 
-function uploadMeetingProofFile({ viewerApplication, matchId, file, onProgress }) {
+function uploadMeetingProofFile({ member, viewerApplication, matchId, file, onProgress }) {
   return new Promise((resolve, reject) => {
-    const currentUser = auth.currentUser;
-    const ownerUid = currentUser?.uid || viewerApplication?.uid || "anonymous";
+    const ownerUid = member.user.uid;
     const storagePath = `twoweeksMatches/${matchId}/proofs/${viewerApplication.id}/${ownerUid}/proof_${Date.now()}_${safeFileName(file.name)}`;
-    const storageRef = ref(storage, storagePath);
+    const storageRef = ref(member.storage, storagePath);
     const uploadTask = uploadBytesResumable(storageRef, file, {
       contentType: file.type || "application/octet-stream",
+      customMetadata: {
+        twoweeksAuthMode: String(viewerApplication?.uid || "") === ownerUid ? "direct" : "session",
+      },
     });
 
     uploadTask.on(
@@ -1964,9 +1685,9 @@ function uploadMeetingProofFile({ viewerApplication, matchId, file, onProgress }
   });
 }
 
-function uploadRawFile({ file, storagePath, onProgress }) {
+function uploadRawFile({ file, storagePath, onProgress, memberStorage = storage }) {
   return new Promise((resolve, reject) => {
-    const storageRef = ref(storage, storagePath);
+    const storageRef = ref(memberStorage, storagePath);
     const uploadTask = uploadBytesResumable(storageRef, file, {
       contentType: file.type || "application/octet-stream",
     });
@@ -1991,15 +1712,15 @@ function uploadRawFile({ file, storagePath, onProgress }) {
   });
 }
 
-function uploadRawProfilePhotoFile({ application, file, index, onProgress }) {
-  const currentUser = auth.currentUser;
-  const ownerUid = currentUser?.uid || application?.uid || "anonymous";
+async function uploadRawProfilePhotoFile({ application, file, index, onProgress, member }) {
+  file = await prepareRegistrationImage(file);
+  const ownerUid = member.user.uid;
   const storagePath = `twoweeksApplications/${application.id}/${ownerUid}/profileEdits/photos/edit_${Date.now()}_${index + 1}_${safeFileName(file.name)}`;
 
-  return uploadRawFile({ file, storagePath, onProgress });
+  return uploadRawFile({ file, storagePath, onProgress, memberStorage: member.storage });
 }
 
-async function resolveProfilePhotos({ application, photos = [], onUploadProgress }) {
+async function resolveProfilePhotos({ application, photos = [], onUploadProgress, member }) {
   const compactPhotos = Array.isArray(photos) ? photos.filter(Boolean).slice(0, TWOWEEKS_MAX_PROFILE_PHOTOS) : [];
   const newFileItems = compactPhotos.filter((item) => item?.source === "file" && item?.file);
   const progressMap = newFileItems.reduce((acc, item, index) => ({ ...acc, [index]: 0 }), {});
@@ -2032,6 +1753,7 @@ async function resolveProfilePhotos({ application, photos = [], onUploadProgress
         application,
         file: item.file,
         index,
+        member,
         onProgress: updateAverageProgress(newFileIndex),
       });
       newFileIndex += 1;
@@ -2051,74 +1773,10 @@ async function resolveProfilePhotos({ application, photos = [], onUploadProgress
   };
 }
 
-async function refreshActiveMatchCandidatePreviews(updatedApplication = {}) {
-  if (!updatedApplication?.id) return;
-
-  try {
-    const matches = await getMatchesForApplication(updatedApplication.id);
-    if (!matches.length) return;
-
-    const inactiveStatuses = new Set([
-      "declined",
-      "rejected",
-      "expired",
-      "failed",
-      "completed",
-      "cancelled",
-      "withdrawn",
-      "rematched",
-      "proposal_expired",
-      "schedule_expired",
-      "counterpart_expired",
-    ]);
-
-    const safePreview = sanitizeCandidateApplicationForViewer(updatedApplication, {
-      photoRevealed: false,
-      organizationVisible: false,
-    });
-
-    const refreshedAtClient = new Date().toISOString();
-    const updateTasks = matches
-      .filter((match) => match?.id && !inactiveStatuses.has(String(match?.status || "")))
-      .map((match) => {
-        const viewerApplicationId =
-          match.maleApplicationId === updatedApplication.id
-            ? match.femaleApplicationId
-            : match.femaleApplicationId === updatedApplication.id
-              ? match.maleApplicationId
-              : "";
-
-        if (!viewerApplicationId) return null;
-
-        return updateDoc(doc(db, "twoweeksMatches", match.id), {
-          [`candidatePreviews.${viewerApplicationId}`]: safePreview,
-          "securePhotoPolicy.proposalStageUsesClearPhotos": true,
-          "securePhotoPolicy.originalPhotoVisibleFromProposal": true,
-          "securePhotoPolicy.previewRefreshedAtClient": refreshedAtClient,
-          "securePhotoPolicy.previewVersion": "clear_v1",
-          updatedAt: serverTimestamp(),
-        });
-      })
-      .filter(Boolean);
-
-    if (updateTasks.length) {
-      const results = await Promise.allSettled(updateTasks);
-      results.forEach((result) => {
-        if (result.status === "rejected") {
-          console.warn(
-            "[TwoWeeksProposal] match candidate preview refresh skipped:",
-            result.reason?.code || result.reason?.message || result.reason
-          );
-        }
-      });
-    }
-  } catch (error) {
-    // 프로필 저장 자체는 성공시킨다. 매칭 스냅샷 갱신 실패는 다음 매칭 생성 시 다시 반영된다.
-    console.warn(
-      "[TwoWeeksProposal] active match candidate preview refresh skipped:",
-      error?.code || error?.message || error
-    );
-  }
+async function refreshActiveMatchCandidatePreviews() {
+  // Public snapshots are refreshed by syncTwoWeeksPrivateProfilePreviews after
+  // server validation and profile approval. Clients cannot overwrite them.
+  return;
 }
 
 export async function updateApplicationProfile({
@@ -2126,7 +1784,7 @@ export async function updateApplicationProfile({
   form,
   onUploadProgress,
 }) {
-  await ensureAuth();
+  const member = await getMemberServices(application);
 
   if (!application?.id) {
     throw new Error("수정할 신청 정보를 찾지 못했습니다.");
@@ -2185,21 +1843,11 @@ export async function updateApplicationProfile({
     throw new Error("자녀 계획을 선택해주세요.");
   }
 
-  if (!form.religion) {
-    throw new Error("현재 종교를 선택해주세요.");
-  }
-
-  if (!form.religionPreference) {
-    throw new Error("상대방 종교에 대한 생각을 선택해주세요.");
-  }
 
   if (!form.smoking) {
     throw new Error("흡연 여부를 선택해주세요.");
   }
 
-  if (!form.smokingPreference) {
-    throw new Error("상대방 흡연 허용 범위를 선택해주세요.");
-  }
 
   if (!form.drinkingFrequency) {
     throw new Error("음주 빈도를 선택해주세요.");
@@ -2209,6 +1857,7 @@ export async function updateApplicationProfile({
     application,
     photos: form.photos,
     onUploadProgress,
+    member,
   });
 
   if (!photoResult.representativePhoto) {
@@ -2238,8 +1887,8 @@ export async function updateApplicationProfile({
     ...(application.matchingPreferences || {}),
     marriagePlan: form.marriagePlan,
     childrenPlan: form.childrenPlan,
-    religion: form.religion,
-    religionPreference: form.religionPreference,
+    religion: application?.consents?.religionSensitive === true ? form.religion : "",
+    religionPreference: application?.consents?.religionSensitive === true ? form.religionPreference : "",
     smoking: form.smoking,
     smokingPreference: form.smokingPreference,
     drinkingFrequency: form.drinkingFrequency,
@@ -2249,9 +1898,11 @@ export async function updateApplicationProfile({
 
   // Protected application fields must be updated by the owner-authorized server function.
   // A direct Firestore update silently conflicts with existing security rules.
-  const callable = httpsCallable(getFunctions(undefined, "asia-northeast3"), "updateTwoWeeksProfile");
+  const callable = httpsCallable(member.functions, "updateTwoWeeksProfile");
   const requestForm = {
     ...form,
+    religion: application?.consents?.religionSensitive === true ? form.religion : "",
+    religionPreference: application?.consents?.religionSensitive === true ? form.religionPreference : "",
     photos: [photoResult.representativePhoto, ...(photoResult.additionalPhotos || [])],
   };
   const response = await callable({ applicationId: application.id, profile: requestForm });
@@ -2291,14 +1942,13 @@ export async function updateApplicationProfile({
 }
 
 export async function requestDepositRefund({ application, verifiedProfile, bankName, accountNumber, accountHolder }) {
-  await ensureAuth();
 
   if (!application?.id) {
     throw new Error("신청 정보를 확인할 수 없습니다.");
   }
 
   try {
-    const functions = getFunctions(undefined, "asia-northeast3");
+    const functions = await getFeedbackViewerFunctions(application);
     const callable = httpsCallable(functions, "requestTwoWeeksDepositRefund");
     const result = await callable({
       applicationId: application.id,
@@ -2315,12 +1965,13 @@ export async function requestDepositRefund({ application, verifiedProfile, bankN
 }
 
 export async function submitVerificationDocumentReplacement({ application, file, onUploadProgress }) {
-  const currentUser = await ensureAuth();
-  if (!currentUser || !application?.id || !file) throw new Error("제출할 직업 인증자료를 확인할 수 없습니다.");
-  const storagePath = `twoweeksApplications/${application.id}/${currentUser.uid}/profileEdits/verification/verification_${Date.now()}_${safeFileName(file.name)}`;
-  const verificationDocument = await uploadRawFile({ file, storagePath, onProgress: onUploadProgress });
+  if (!application?.id || !file) throw new Error("제출할 직업 인증자료를 확인할 수 없습니다.");
+  file = await prepareRegistrationImage(file, { document: true });
+  const member = await getMemberServices(application);
+  const storagePath = `twoweeksApplications/${application.id}/${member.user.uid}/profileEdits/verification/verification_${Date.now()}_${safeFileName(file.name)}`;
+  const verificationDocument = await uploadRawFile({ file, storagePath, onProgress: onUploadProgress, memberStorage: member.storage });
   try {
-    const functions = getFunctions(undefined, "asia-northeast3");
+    const functions = member.functions;
     const callable = httpsCallable(functions, "submitTwoWeeksVerificationDocument");
     const result = await callable({ applicationId: application.id, verificationDocument });
     return result?.data || { ok: true };
@@ -2330,27 +1981,24 @@ export async function submitVerificationDocumentReplacement({ application, file,
 }
 
 export async function getVerificationDocumentStatus({ application }) {
-  await ensureAuth();
   if (!application?.id) throw new Error("신청 정보를 확인할 수 없습니다.");
-  const functions = getFunctions(undefined, "asia-northeast3");
+  const functions = await getFeedbackViewerFunctions(application);
   const callable = httpsCallable(functions, "getTwoWeeksVerificationDocumentStatus");
   const result = await callable({ applicationId: application.id });
   return result?.data || { ok: true, document: null, review: null };
 }
 
 export async function getWithdrawalPreview({ application }) {
-  await ensureAuth();
   if (!application?.id) throw new Error("신청 정보를 확인할 수 없습니다.");
-  const functions = getFunctions(undefined, "asia-northeast3");
+  const functions = await getFeedbackViewerFunctions(application);
   const callable = httpsCallable(functions, "getTwoWeeksWithdrawalPreview");
   const result = await callable({ applicationId: application.id });
   return result?.data || null;
 }
 
 export async function requestWithdrawal({ application, ...payload }) {
-  await ensureAuth();
   if (!application?.id) throw new Error("탈퇴할 신청 정보를 확인할 수 없습니다.");
-  const functions = getFunctions(undefined, "asia-northeast3");
+  const functions = await getFeedbackViewerFunctions(application);
   const callable = httpsCallable(functions, "requestTwoWeeksWithdrawal");
   const result = await callable({ applicationId: application.id, ...payload, confirmed: true });
   return result?.data || { ok: true };
@@ -2360,8 +2008,9 @@ export async function loadMutualContact({ viewerApplication, match }) {
   if (!viewerApplication?.id || !match?.id) return null;
 
   try {
-    await ensureAuth();
-    const functions = getFunctions(undefined, "asia-northeast3");
+    // Use the member-scoped QA auth when appropriate. The default Firebase
+    // session may belong to the operator and must not be replaced.
+    const functions = await getFeedbackViewerFunctions(viewerApplication);
     const callable = httpsCallable(functions, "getTwoWeeksMutualContact");
     const result = await callable({
       viewerApplicationId: viewerApplication.id,
@@ -2380,8 +2029,7 @@ export async function ensureFeedbackAccess({ viewerApplication, match }) {
   }
 
   try {
-    await ensureAuth();
-    const functions = getFunctions(undefined, "asia-northeast3");
+    const functions = await getFeedbackViewerFunctions(viewerApplication);
     const callable = httpsCallable(functions, "ensureTwoWeeksFeedbackAccess");
     const result = await callable({
       viewerApplicationId: viewerApplication.id,
@@ -2404,8 +2052,7 @@ export async function ensureReviewAccess({ viewerApplication, match }) {
   }
 
   try {
-    await ensureAuth();
-    const functions = getFunctions(undefined, "asia-northeast3");
+    const functions = await getFeedbackViewerFunctions(viewerApplication);
     const callable = httpsCallable(functions, "ensureTwoWeeksReviewAccess");
     const result = await callable({
       viewerApplicationId: viewerApplication.id,
@@ -2428,8 +2075,7 @@ export async function cancelCurrentMatch({ viewerApplication, match, reason = ""
   }
 
   try {
-    await ensureAuth();
-    const functions = getFunctions(undefined, "asia-northeast3");
+    const functions = await getFeedbackViewerFunctions(viewerApplication);
     const callable = httpsCallable(functions, "cancelTwoWeeksMatch");
     const result = await callable({
       viewerApplicationId: viewerApplication.id,
@@ -2450,8 +2096,7 @@ export async function setMatchingAvailability({ viewerApplication, action = "res
   }
 
   try {
-    await ensureAuth();
-    const functions = getFunctions(undefined, "asia-northeast3");
+    const functions = await getFeedbackViewerFunctions(viewerApplication);
     const callable = httpsCallable(functions, "setTwoWeeksMatchingAvailability");
     const result = await callable({
       applicationId: viewerApplication.id,
@@ -2466,12 +2111,13 @@ export async function setMatchingAvailability({ viewerApplication, action = "res
 
 // Lightweight past-introduction summaries only: no candidate identity/photos are returned.
 // Existing participant-scoped Firestore rules apply to both queries.
-export async function loadRecentIntroHistory(applicationId = "", excludeMatchId = "") {
+export async function loadRecentIntroHistory(applicationId = "", excludeMatchId = "", viewerApplication = {}) {
   const id = String(applicationId || "").trim();
   if (!id) return [];
+  const { db: viewerDb } = await getMemberServices(viewerApplication);
   const [male, female] = await Promise.allSettled([
-    getDocs(query(collection(db, "twoweeksMatches"), where("maleApplicationId", "==", id))),
-    getDocs(query(collection(db, "twoweeksMatches"), where("femaleApplicationId", "==", id))),
+    getDocs(query(collection(viewerDb, "twoweeksMatches"), where("maleApplicationId", "==", id), where("privacyPolicyVersion", "==", "private_org_v1"))),
+    getDocs(query(collection(viewerDb, "twoweeksMatches"), where("femaleApplicationId", "==", id), where("privacyPolicyVersion", "==", "private_org_v1"))),
   ]);
   if (male.status === "rejected" && female.status === "rejected") {
     throw new Error("지난 소개 조회 권한을 확인하지 못했어요.");

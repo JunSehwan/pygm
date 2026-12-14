@@ -1,0 +1,13 @@
+const assert = require('node:assert/strict');
+const {classifyTestApplication,isProtectedOwnerApplication,isArchivedOwnerMatch} = require('../functions/twoWeeksTestResetEligibility');
+const uid='some-admin-uid';
+const verifiedOwner={uid,testMode:false,basic:{phone:'010-7578-1252',phoneVerified:true},phoneIdentityVerification:{verified:true,provider:'PORTONE'}};
+assert.equal(isProtectedOwnerApplication(verifiedOwner,uid),true);
+assert.equal(isProtectedOwnerApplication(verifiedOwner,'not-the-admin'),false);
+assert.equal(isProtectedOwnerApplication({...verifiedOwner,testMode:true},uid),false);
+assert.equal(isProtectedOwnerApplication({...verifiedOwner,basic:{phone:'01012345678',phoneVerified:true}},uid),false);
+assert.equal(isProtectedOwnerApplication({...verifiedOwner,phoneIdentityVerification:{verified:false,provider:'PORTONE'}},uid),false);
+assert.equal(classifyTestApplication(verifiedOwner,'matching').safe,false,'verified real member must never be QA reset target');
+for (const status of ['completed','expired','declined','cancelled']) assert.equal(isArchivedOwnerMatch({status}),true);
+for (const status of ['confirmed','mutualAccepted','proposed','scheduled','']) assert.equal(isArchivedOwnerMatch({status}),false);
+console.log('Protected verified owner regressions: PASS');

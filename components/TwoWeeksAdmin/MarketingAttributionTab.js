@@ -14,7 +14,7 @@ const SOURCE_OPTIONS = [
   ["munto", "문토"],
   ["frip", "프립"],
   ["danggeun", "당근"],
-  ["open_chat", "오픈채팅"],
+  // ["open_chat", "오픈채팅"],
   ["offline", "오프라인/QR"],
   ["search", "검색"],
   ["referral", "추천"],
@@ -193,7 +193,7 @@ export default function MarketingAttributionTab() {
             </div>
           </Section>
 
-          <Section title="캠페인 성과" desc="방문은 캠페인별 동일 브라우저를 한 번만 집계합니다. 매칭 가능은 승인 후 회원별 예치금 충족 또는 면제 상태입니다.">
+          <Section title="캠페인 성과" desc="방문은 캠페인별 동일 브라우저를 한 번만 집계합니다. 매칭 가능은 승인 후 회원별 만남 보증금 충족 또는 면제 상태입니다.">
             <div className="overflow-x-auto border border-zinc-200">
               <table className="min-w-[1180px] w-full border-collapse text-left">
                 <thead className="bg-zinc-950 text-white">

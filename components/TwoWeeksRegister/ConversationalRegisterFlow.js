@@ -1,5 +1,10 @@
-import { useState } from "react";
-import { FiArrowLeft, FiCheck, FiChevronRight, FiShield } from "react-icons/fi";
+import experience from "../../functions/shared/twoWeeksExperience";
+import { Chips, PriorityFields } from "../TwoWeeksShared/StoryFields";
+import styles from "../TwoWeeksShared/Experience.module.css";
+import { useEffect, useState } from "react";
+import { WICKY_POSES } from "../TwoWeeksShared/visualBrand";
+import IntroductionConditionsCard from "./IntroductionConditionsCard";
+import { FiArrowLeft, FiCheck, FiChevronDown, FiChevronRight, FiShield, FiMapPin, FiUser, FiCheckCircle, FiUploadCloud } from "react-icons/fi";
 import ConsentAgreementPanel from "./ConsentAgreementPanel";
 import PhotoUploadGrid from "./PhotoUploadGrid";
 import { FieldError, useObjectUrl } from "./FormControls";
@@ -8,7 +13,6 @@ import {
   COMPANY_SCALE_OPTIONS,
   CHILDREN_PLAN_OPTIONS,
   DRINKING_FREQUENCY_OPTIONS,
-  DRINKING_PREFERENCE_OPTIONS,
   EDUCATION_OPTIONS,
   INTEREST_GROUPS,
   JOB_CATEGORIES,
@@ -18,99 +22,22 @@ import {
   RELIGION_PREFERENCE_OPTIONS,
   SELF_REPORTED_SOURCE_OPTIONS,
   SMOKING_OPTIONS,
-  SMOKING_PREFERENCE_OPTIONS,
-  TARGET_BIRTH_YEAR_MAX,
-  TARGET_BIRTH_YEAR_MIN,
   TIME_SLOTS,
 } from "./constants";
 import { formatFullAgeLabel, formatPhone } from "./helpers";
 import { SCHOOL_NAME_SUGGESTIONS } from "./schoolOptions";
+import { eligibleBirthYears, MIN_HEIGHT, MAX_HEIGHT, MIN_INTRO_LENGTH, MAX_INTRO_LENGTH, introCharacterCount } from "../TwoWeeksShared/registrationRules";
 
-// 내 정보 → 실제 만남 → 상대 선호 → 마무리. 기존 저장 필드명은 변경하지 않습니다.
-export const REGISTER_SCREENS = [
-  "welcome", "identity", "basic", "profile", "introduction", "job", "jobProof",
-  "education", "traits", "marriage", "children", "smoking", "religion", "drinking",
-  "meeting", "availability", "midpoint",
-  "preference", "preferenceLifestyle", "preferenceReligion", "preferenceStyle",
-  "source", "consent", "review",
-];
-
-const STAGE_META = [
-  { label: "본인 확인", screens: ["identity", "basic"] },
-  { label: "나를 소개하기", screens: ["profile", "introduction", "job", "jobProof", "education", "traits", "marriage", "children", "smoking", "religion", "drinking"] },
-  { label: "실제 만남 준비", screens: ["meeting", "availability", "midpoint"] },
-  { label: "원하는 상대", screens: ["preference", "preferenceLifestyle", "preferenceReligion", "preferenceStyle"] },
-  { label: "마무리", screens: ["source", "consent", "review"] },
-];
+import { REGISTER_SCREENS, REGISTER_STAGES } from "./registrationFlowModel.mjs";
+export { REGISTER_SCREENS };
 
 const optionValue = (option) => typeof option === "string" ? option : option.value;
 const optionLabel = (option) => typeof option === "string" ? option : option.label;
 
-// 질문을 읽어주기보다 다음 행동과 진행 상황을 친근하게 돕는 한마디.
-const WICKY_MESSAGES = {
-  welcome: "반가워요! 빠르게 이성소개를 진행할 수 있게 제가 옆에서 도와드릴게요.",
-  identity: "안전한 만남의 첫걸음이에요. 인증이 끝나면 바로 다음으로 넘어갈게요!",
-  basic: "좋아요! 기본정보까지 적으면 우리 소개가 본격적으로 시작돼요.",
-  profile: "가장 나다운 사진을 골라봐요. 대표사진이 첫인상을 만들어줄 거예요.",
-  introduction: "거창하게 쓰지 않아도 괜찮아요. 자연스럽게 나를 표현해봐요!",
-  job: "어떤 일을 하는지도 중요한 나의 이야기죠. 내 직업을 골라주세요.",
-  jobProof: "여기까지 잘하고 있어요! 직업정보도 채우면 소개가 더 든든해져요.",
-  education: "학교명을 입력하면 비슷한 이름도 찾아드릴게요. 안 보이면 직접 적어도 돼요.",
-  traits: "조금 더 나를 알아가는 시간이에요. 잘 모르는 항목은 건너뛰어도 좋아요.",
-  marriage: "이제 관계에서 중요하게 생각하는 방향을 하나씩 알아볼게요.",
-  children: "좋아요, 멋진 소개가 만들어지고 있어요. 편한 답을 골라주세요!",
-  smoking: "작은 생활 습관도 서로 이해하는 데 도움이 돼요.",
-  religion: "다른 사람의 정답 말고, 내 마음에 맞는 답이면 충분해요.",
-  drinking: "내 이야기는 거의 완성됐어요. 이제 실제 만남을 준비해볼까요?",
-  meeting: "가능한 지역을 많이 남길수록 소개할 분을 더 폭넓게 찾을 수 있어요!",
-  availability: "가능한 시간을 넉넉하게 선택하면 서로 맞는 일정을 찾기 한결 수월해져요.",
-  midpoint: "와, 꽤 근사한 프로필이 됐어요! 이제 어울리는 상대의 모습을 그려봐요.",
-  preference: "여기부터는 선택사항이에요. 나이가 중요하지 않다면 그대로 넘어가도 돼요.",
-  preferenceLifestyle: "내 생활과 원하는 상대의 생활은 다를 수 있죠. 편한 범위만 알려주세요.",
-  preferenceReligion: "서로 다른 생각을 존중할 수 있는지도 중요한 소개 기준이에요.",
-  preferenceStyle: "점점 더 또렷해지고 있어요! 어떤 분과 있으면 편안할지 골라봐요.",
-  source: "친구 또는 지인분에게 추천받으셨어요?",
-  consent: "하나만 더요! 마지막 약속만 확인하면 우리 프로필이 완성돼요.",
-  review: "완성했어요! 함께 만든 프로필을 보고 준비를 마무리해요.",
-};
-
-// 글자 수 기준 강제 줄바꿈은 단어를 찢어 놓을 수 있습니다.
-// 문장부호 단위로만 문장을 분리하고, 각 문장 내부는 CSS가 화면 폭에 맞게 자연스럽게 줄바꿈합니다.
-function wickySentences(copy) {
-  return (String(copy || "").match(/[^.!?]+[.!?]*/g) || [])
-    .map((sentence) => sentence.trim())
-    .filter(Boolean);
-}
-
-function WickyGuide({ screen, form }) {
-  let copy = WICKY_MESSAGES[screen];
-  if (!copy) return null;
-  if (screen === "traits" && form?.interests?.length === 3) copy = "벌써 관심사도 세 가지나 골랐네요! 함께 이야기할 소재가 늘어났어요.";
-  if (screen === "meeting" && form?.activityAreas?.length > 0) copy = `현재 ${form.activityAreas.length}개 지역이 선택됐어요. 가능성이 넓어지도록, 어려운 곳만 해제해 주세요!`;
-  if (screen === "availability" && form?.availableTimeSlots?.length > 0) copy = `지금 ${form.availableTimeSlots.length}개 시간대가 선택됐어요. 어려운 시간만 해제하면 돼요!`;
-  const photo = screen === "welcome" ? "wicky-welcome.png" : screen === "review" || screen === "midpoint" ? "wicky-success.png" : "wicky-phone.png";
-  return (
-    <div className="mt-12 flex items-start gap-3.5" aria-label="윅키 안내">
-      <img src={`/images/twoweeks/wicky/${photo}`} alt="윅키" draggable={false}
-        className={screen === "welcome" ? "wicky-float h-[96px] w-[96px] shrink-0 object-contain sm:h-[104px] sm:w-[104px]" : "wicky-float h-[72px] w-[72px] shrink-0 object-contain sm:h-[78px] sm:w-[78px]"} />
-      <p className="relative min-w-0 flex-1 rounded-[20px] rounded-tl-[10px] bg-[#f0f5ff] px-4 py-3.5 text-[14px] font-bold leading-[1.62] tracking-[-0.02em] text-[#355a89] break-keep [overflow-wrap:break-word] sm:px-5 sm:py-4 sm:text-[15px]">
-        {wickySentences(copy).map((sentence, i) => (
-          <span key={`${screen}-${i}`} className="block break-keep">{sentence}</span>
-        ))}
-      </p>
-      <style jsx>{`
-        .wicky-float{animation:wicky-floating 3s ease-in-out infinite;transform-origin:50% 80%;}
-        @keyframes wicky-floating{0%,100%{transform:translateY(0) rotate(-2deg)}50%{transform:translateY(-5px) rotate(2deg)}}
-        @media(prefers-reduced-motion:reduce){.wicky-float{animation:none}}
-      `}</style>
-    </div>
-  );
-}
-
-function ChoiceGrid({ options, value, onChange, multiple = false, max, columns = 2 }) {
+export function ChoiceGrid({ options, value, onChange, multiple = false, max, columns = 2 }) {
   const values = multiple ? (Array.isArray(value) ? value : []) : [];
   return (
-    <div className={`grid gap-3 ${columns === 1 ? "grid-cols-1" : "grid-cols-2"}`}>
+    <div className={`tw-choice-grid grid gap-2 ${columns === 1 ? "grid-cols-1" : "grid-cols-2"}`}>
       {options.map((option) => {
         const itemValue = optionValue(option);
         const selected = multiple ? values.includes(itemValue) : value === itemValue;
@@ -120,13 +47,14 @@ function ChoiceGrid({ options, value, onChange, multiple = false, max, columns =
             type="button"
             key={itemValue}
             disabled={disabled}
+            aria-pressed={selected}
             onClick={() => {
               if (!multiple) return onChange(itemValue);
               onChange(selected ? values.filter((item) => item !== itemValue) : [...values, itemValue]);
             }}
-            className={` rounded-[12px] min-h-4 border px-3.5 py-2.5 text-left text-sm font-bold border-solid transition active:scale-[0.99] ${selected ? "border-[#2d6cdf] bg-[#f2f6ff] text-[#1d55ad]" : "border-[#dce3eb] bg-white text-[#263f58] hover:border-[#9eb7d7] hover:bg-[#fafbfd]"} ${disabled ? "opacity-35" : ""}`}
+            className={`tw-choice-button rounded-xl min-h-[44px] border px-3 py-2.5 text-left text-[length:var(--tw-picker-option-size,1rem)] font-bold border-solid transition active:scale-[0.99] ${selected ? "border-[var(--tw-picker-accent,#bd3e39)] bg-[var(--tw-picker-selected,#fbf0ee)] text-[var(--tw-picker-accent,#a6312d)]" : "border-[var(--tw-picker-line,#deded9)] bg-white text-[var(--tw-picker-ink,#191919)] hover:border-[var(--tw-picker-line,#deded9)] hover:bg-[var(--tw-picker-surface,#f5f5f1)]"} ${disabled ? "opacity-35" : ""}`}
           >
-            <span className="flex items-center justify-between gap-2">{optionLabel(option)}{selected ? <FiCheck /> : null}</span>
+            <span className="flex items-center justify-between gap-2">{optionLabel(option)}<span aria-hidden="true" className={`tw-choice-indicator ${selected ? "is-selected" : ""}`}>{selected ? <FiCheck /> : null}</span></span>
           </button>
         );
       })}
@@ -138,36 +66,50 @@ function TextField({ value, onChange, placeholder, type = "text", inputMode, max
   return (
     <div data-tw-field="true">
       <input type={type} inputMode={inputMode} value={value || ""} maxLength={maxLength} disabled={disabled}
-        onChange={(event) => onChange(event.target.value)} placeholder={placeholder}
-        className={`h-14 w-full rounded-[10px] border bg-white px-4 text-base font-semibold text-[#142b40] outline-none transition placeholder:text-[#a9b5c1] focus:border-[#2d6cdf] focus:ring-2 focus:ring-[#2d6cdf]/10 ${disabled ? "border-[#e3e8ef] bg-[#f5f7f9] text-[#6f8191]" : "border-[#d5dde6]"} ${error ? "border-rose-400" : ""}`} />
+        onChange={(event) => onChange(event.target.value)} placeholder={placeholder} aria-label={placeholder} aria-invalid={Boolean(error)}
+        className={`min-h-[44px] w-full rounded-[10px] border bg-white px-4 text-[16px] font-semibold text-[#191919] outline-none transition placeholder:text-[#666661] focus:border-[#191919] focus:ring-2 focus:ring-[#191919]/10 ${disabled ? "border-[#deded9] bg-[#f5f5f1] text-[#191919]" : "border-[#deded9]"} ${error ? "border-rose-400" : ""}`} />
       <FieldError>{error}</FieldError>
     </div>
   );
 }
 
 // 선택형 관심사: 전체 50여 개를 한 번에 나열하지 않고 카테고리별로 보여줍니다.
-function InterestPicker({ value, onChange }) {
+function SlimSelect({ value, onChange, options, placeholder, error, suffix = "" }) {
+ return <div data-tw-field="true">
+   <div className="relative">
+     <select value={value || ""} onChange={(event)=>onChange(event.target.value)}
+       className={`min-h-[44px] w-full appearance-none rounded-md border bg-white px-4 pr-12 text-[16px] font-bold text-[#191919] outline-none transition focus:border-[#191919] focus:ring-2 focus:ring-[#191919]/10 ${error ? "border-rose-400" : "border-[#deded9]"}`}>
+       <option value="">{placeholder}</option>
+       {options.map((option)=><option key={option} value={String(option)}>{option}{suffix}</option>)}
+     </select>
+     <span aria-hidden="true" className="pointer-events-none absolute right-4 top-3.5 text-sm text-[#666661]">⌄</span>
+   </div>
+   <FieldError>{error}</FieldError>
+ </div>;
+}
+
+export function InterestPicker({ value, onChange }) {
   const [activeCategory, setActiveCategory] = useState(0);
   const values = Array.isArray(value) ? value : [];
   const active = INTEREST_GROUPS[activeCategory];
   return (
     <div>
       <div className="mb-3 flex items-center justify-between gap-3">
-        <span className="text-sm font-bold text-[#29445d]">내 관심사 <span className="font-medium text-[#71869c]">(최대 3개)</span></span>
-        <span className="text-sm font-extrabold text-[#2465c9]">{values.length}/3</span>
+        <span className="text-sm font-bold text-[var(--tw-picker-ink,#191919)]">내 관심사 <span className="font-medium text-[var(--tw-picker-muted,#666661)]">(최대 3개)</span></span>
+        <span className="text-sm font-extrabold text-[var(--tw-picker-ink,#191919)]">{values.length}/3</span>
       </div>
       {values.length > 0 ? (
         <div className="mb-4 flex flex-wrap gap-2" aria-label="선택한 관심사">
           {values.map((v) => <button type="button" key={v} onClick={() => onChange(values.filter((i) => i !== v))}
-            className="rounded-full border border-[#bad0f9] bg-[#eff5ff] px-3 py-1.5 text-xs font-bold text-[#1d55ad]" aria-label={`${v} 선택 해제`}>{v} ×</button>)}
+            className="rounded-full border border-[var(--tw-picker-line,#deded9)] bg-[var(--tw-picker-surface,#f5f5f1)] px-3 py-1.5 text-xs font-bold text-[var(--tw-picker-ink,#191919)]" aria-label={`${v} 선택 해제`}>{v} ×</button>)}
         </div>
       ) : null}
       <div className="interest-tabs -mx-1 mb-6 flex gap-2 overflow-x-auto px-1 pb-5" role="tablist" aria-label="관심사 카테고리">
         {INTEREST_GROUPS.map((category, idx) => <button type="button" key={category.name} role="tab" aria-selected={activeCategory === idx}
-          onClick={() => setActiveCategory(idx)} className={`shrink-0 rounded-full border border-solid px-3.5 py-2 text-xs font-bold ${activeCategory === idx ? "border-[#2d6cdf] bg-[#2d6cdf] text-white" : "border-[#dce3eb] bg-white text-[#546b82]"}`}>{category.name}</button>)}
+          onClick={() => setActiveCategory(idx)} className={`shrink-0 rounded-full border border-solid px-3.5 py-2 text-xs font-bold ${activeCategory === idx ? "border-[var(--tw-picker-accent,#bd3e39)] bg-[var(--tw-picker-selected,#fbf0ee)] text-[var(--tw-picker-accent,#a6312d)]" : "border-[var(--tw-picker-line,#deded9)] bg-white text-[var(--tw-picker-ink,#191919)]"}`}>{category.name}</button>)}
       </div>
       <div className="pt-2"><ChoiceGrid options={active.items} value={values} multiple max={3} onChange={onChange} /></div>
-      <p className="mt-4 text-xs font-medium text-[#8192a5]">선택한 항목을 다시 누르면 취소할 수 있어요.</p>
+      <p className="mt-4 text-xs font-medium text-[var(--tw-picker-muted,#666661)]">선택한 항목을 다시 누르면 취소할 수 있어요.</p>
       <style jsx>{`.interest-tabs{scrollbar-width:none;} .interest-tabs::-webkit-scrollbar{display:none;}`}</style>
     </div>
   );
@@ -179,7 +121,7 @@ const MBTI_PAIRS = [
   { label: "판단 기준", letters: ["T", "F"], hints: ["사고", "감정"] },
   { label: "생활 방식", letters: ["J", "P"], hints: ["계획", "즉흥"] },
 ];
-function MbtiPicker({ value, draft, onChange }) {
+export function MbtiPicker({ value, draft, onChange }) {
   const letters = /^[EI][SN][TF][JP]$/.test(draft || "") ? draft
     : /^[EI][SN][TF][JP]$/.test(value || "") ? value
       : /^[EI_][SN_][TF_][JP_]$/.test(draft || "") ? draft : "____";
@@ -191,21 +133,21 @@ function MbtiPicker({ value, draft, onChange }) {
     onChange({ mbtiDraft: result, mbti: result.includes("_") ? "" : result });
   };
   return (
-    <div className="rounded-xl border border-[#e0e6f0] bg-[#fafbfe] p-4">
-      <div className="mb-3 flex items-center justify-between"><span className="text-sm font-bold text-[#29445d]">MBTI</span><span className="text-xs font-bold text-[#6381a4]">{count === 4 ? letters : `${count}/4 선택`}</span></div>
-      <div className="grid gap-2.5">
+    <div className="rounded-xl border border-[var(--tw-picker-line,#deded9)] bg-[var(--tw-picker-surface,#f5f5f1)] p-4">
+      <div className="mb-3 flex items-center justify-between"><span className="text-sm font-bold text-[var(--tw-picker-ink,#191919)]">MBTI</span><span className="text-xs font-bold text-[var(--tw-picker-muted,#666661)]">{count === 4 ? letters : `${count}/4 선택`}</span></div>
+      <div className="tw-mbti-pairs grid gap-2.5">
         {MBTI_PAIRS.map((pair, idx) => <div key={pair.label} className="flex items-center gap-3">
-          <span className="min-w-0 flex-1 text-xs font-semibold text-[#657b90]">{pair.label}</span>
-          <div className="grid w-[190px] grid-cols-2 gap-1.5">
+          <span className="min-w-0 flex-1 text-xs font-semibold text-[var(--tw-picker-ink,#191919)]">{pair.label}</span>
+          <div className="tw-mbti-options grid w-[min(52%,190px)] grid-cols-2 gap-1.5">
             {pair.letters.map((letter, i) => <button key={letter} type="button" aria-pressed={letters[idx] === letter}
               onClick={() => selectLetter(idx, letter)}
-              className={`flex h-11 flex-col items-center justify-center rounded-[9px] border border-solid transition ${letters[idx] === letter ? "border-[#2d6cdf] bg-[#2d6cdf] text-white" : "border-[#d7e0ea] bg-white text-[#29445d]"}`}>
+              className={`flex h-11 flex-col items-center justify-center rounded-[9px] border border-solid transition ${letters[idx] === letter ? "border-[var(--tw-picker-accent,#bd3e39)] bg-[var(--tw-picker-selected,#fbf0ee)] text-[var(--tw-picker-accent,#a6312d)]" : "border-[var(--tw-picker-line,#deded9)] bg-white text-[var(--tw-picker-ink,#191919)]"}`}>
                 <span className="text-sm font-extrabold leading-4">{letter}</span><span className="mt-0.5 text-[10px] leading-3 opacity-80">{pair.hints[i]}</span>
               </button>)}
           </div>
         </div>)}
       </div>
-      <p className="mt-3 text-xs text-[#8496a8]">잘 모르겠다면 선택하지 않아도 괜찮아요.</p>
+      <p className="mt-3 text-xs text-[var(--tw-picker-muted,#666661)]">잘 모르겠다면 선택하지 않아도 괜찮아요.</p>
     </div>
   );
 }
@@ -226,25 +168,24 @@ function SchoolAutocomplete({ value, onChange, error }) {
   };
   return (
     <div className="relative" data-tw-field="true">
-      <div className="mb-2 text-sm font-bold text-[#29445d]">학교명 <span className="text-[#3268d9]">· 필수</span></div>
+      <div className="mb-2 text-sm font-bold text-[#191919]">학교명 <span className="text-[#191919]">· 필수</span></div>
       <input type="text" value={value || ""} onFocus={() => setOpened(true)} onBlur={() => setTimeout(() => setOpened(false), 120)}
         onChange={(event) => { onChange(event.target.value); setOpened(true); setFocusedIndex(-1); }} onKeyDown={onKeyDown}
         autoComplete="off" maxLength={60} placeholder="예: 한국대학교" aria-autocomplete="list"
-        className="h-14 w-full rounded-[10px] border border-[#d5dde6] bg-white px-4 text-base font-semibold text-[#142b40] outline-none focus:border-[#2d6cdf]" />
-      {opened && matched.length > 0 ? <div role="listbox" aria-label="학교명 추천" className="absolute left-0 right-0 top-[92px] z-30 max-h-[260px] overflow-y-auto rounded-xl border border-[#d6e1ee] bg-white py-1 shadow-[0_12px_30px_rgba(15,42,67,0.13)]">
+        className="h-14 w-full rounded-[10px] border border-[#deded9] bg-white px-4 text-[16px] font-semibold text-[#191919] outline-none focus:border-[#191919]" />
+      {opened && matched.length > 0 ? <div role="listbox" aria-label="학교명 추천" className="absolute left-0 right-0 top-[92px] z-30 max-h-[260px] overflow-y-auto rounded-xl border border-[#deded9] bg-white py-1 shadow-[0_12px_30px_rgba(15,42,67,0.13)]">
         {matched.map((item, idx) => <button type="button" key={item} role="option" aria-selected={idx === focusedIndex}
           onMouseDown={(e) => e.preventDefault()} onClick={() => choose(item)}
-          className={`block w-full px-4 py-3 text-left text-sm font-semibold ${idx === focusedIndex ? "bg-[#eaf2ff] text-[#1769d2]" : "text-[#29445d] hover:bg-[#f0f6ff]"}`}>{item}</button>)}
+          className={`block w-full px-4 py-3 text-left text-sm font-semibold ${idx === focusedIndex ? "bg-[#f5f5f1] text-[#191919]" : "text-[#191919] hover:bg-[#f5f5f1]"}`}>{item}</button>)}
       </div> : null}
       <FieldError>{error}</FieldError>
-      <p className="mt-2 text-xs leading-5 text-[#8496a8]">목록에 없는 학교는 직접 입력할 수 있어요. 고등학교도 가능합니다.</p>
     </div>
   );
 }
 
 const AGE_MIN = 20;
 const AGE_MAX = 55;
-function AgeRangePicker({ min, max, onChange }) {
+export function AgeRangePicker({ min, max, onChange }) {
   const direct = Boolean(min !== "" && max !== "" && min != null && max != null);
   const low = direct ? Math.min(AGE_MAX, Math.max(AGE_MIN, Number(min))) : 27;
   const high = direct ? Math.min(AGE_MAX, Math.max(low, Number(max))) : 42;
@@ -254,32 +195,32 @@ function AgeRangePicker({ min, max, onChange }) {
     <div>
       <div className="mb-5 grid grid-cols-2 gap-3">
         <button type="button" aria-pressed={!direct} onClick={() => onChange("", "")}
-          className={`min-h-12 rounded-xl border text-sm font-bold ${!direct ? "border-[#2d6cdf] bg-[#eff5ff] text-[#1d55ad]" : "border-[#dce3eb] text-[#506781]"}`}>상관없어요</button>
+          className={`min-h-12 rounded-xl border border-solid text-sm font-bold ${!direct ? "border-[var(--tw-picker-accent,#191919)] bg-[var(--tw-picker-surface,#f5f5f1)] text-[var(--tw-picker-ink,#191919)]" : "border-[var(--tw-picker-line,#deded9)] text-[var(--tw-picker-ink,#191919)]"}`}>아직 정하지 않았어요</button>
         <button type="button" aria-pressed={direct} onClick={() => { if (!direct) onChange(String(low), String(high)); }}
-          className={`min-h-12 rounded-xl border text-sm font-bold ${direct ? "border-[#2d6cdf] bg-[#eff5ff] text-[#1d55ad]" : "border-[#dce3eb] text-[#506781]"}`}>범위 선택하기</button>
+          className={`min-h-12 rounded-xl border border-solid text-sm font-bold ${direct ? "border-[var(--tw-picker-accent,#191919)] bg-[var(--tw-picker-surface,#f5f5f1)] text-[var(--tw-picker-ink,#191919)]" : "border-[var(--tw-picker-line,#deded9)] text-[var(--tw-picker-ink,#191919)]"}`}>범위 선택하기</button>
       </div>
-      {direct ? <div className="rounded-xl border border-[#e0e6ef] bg-[#fafbfe] px-5 py-6">
+      {direct ? <div className="rounded-xl border border-[var(--tw-picker-line,#deded9)] bg-[var(--tw-picker-surface,#f5f5f1)] px-5 py-6">
         <div className="flex items-center justify-between gap-4 text-center">
-          <div><div className="text-xs font-semibold text-[#8190a1]">최소 나이</div><div className="mt-1 text-xl font-extrabold text-[#1769d2]">{low}세</div></div>
-          <div className="text-sm font-bold text-[#9aa9b8]">~</div>
-          <div><div className="text-xs font-semibold text-[#8190a1]">최대 나이</div><div className="mt-1 text-xl font-extrabold text-[#1769d2]">{high}세</div></div>
+          <div><div className="text-xs font-semibold text-[var(--tw-picker-muted,#666661)]">최소 나이</div><div className="mt-1 text-xl font-extrabold text-[var(--tw-picker-ink,#191919)]">{low}세</div></div>
+          <div className="text-sm font-bold text-[var(--tw-picker-muted,#666661)]">~</div>
+          <div><div className="text-xs font-semibold text-[var(--tw-picker-muted,#666661)]">최대 나이</div><div className="mt-1 text-xl font-extrabold text-[var(--tw-picker-ink,#191919)]">{high}세</div></div>
         </div>
         <div className="tw-age-range relative mb-7 mt-8 h-7" aria-label="희망 연령 범위">
-          <div className="absolute inset-x-0 top-[12px] h-[5px] rounded-full bg-[#dfe6ee]" />
-          <div className="absolute top-[12px] h-[5px] rounded-full bg-[#2d6cdf]" style={{ left: `${start}%`, width: `${Math.max(0, end - start)}%` }} />
+          <div className="absolute inset-x-0 top-[12px] h-[5px] rounded-full bg-[var(--tw-picker-surface,#f5f5f1)]" />
+          <div className="absolute top-[12px] h-[5px] rounded-full bg-[var(--tw-picker-accent,#191919)]" style={{ left: `${start}%`, width: `${Math.max(0, end - start)}%` }} />
           <input type="range" min={AGE_MIN} max={AGE_MAX} value={low} aria-label="희망 최소 나이" onChange={(e) => onChange(String(Math.min(Number(e.target.value), high)), String(high))}
             className="tw-age-input absolute inset-x-0 top-0 z-[5] w-full" />
           <input type="range" min={AGE_MIN} max={AGE_MAX} value={high} aria-label="희망 최대 나이" onChange={(e) => onChange(String(low), String(Math.max(Number(e.target.value), low)))}
             className="tw-age-input absolute inset-x-0 top-0 z-[6] w-full" style={{ zIndex: high - low < 2 ? 4 : 6 }} />
         </div>
-        <div className="flex justify-between text-xs font-semibold text-[#9baab9]"><span>{AGE_MIN}세</span><span>{AGE_MAX}세</span></div>
+        <div className="flex justify-between text-xs font-semibold text-[var(--tw-picker-muted,#666661)]"><span>{AGE_MIN}세</span><span>{AGE_MAX}세</span></div>
         <style jsx>{`
           .tw-age-input { appearance: none; -webkit-appearance: none; background: transparent; height: 30px; pointer-events: none; }
-          .tw-age-input::-webkit-slider-thumb { appearance: none; -webkit-appearance: none; height: 22px; width: 22px; border-radius: 50%; background: #fff; border: 5px solid #2d6cdf; box-shadow: 0 2px 8px #102a4329; cursor: grab; pointer-events: auto; }
-          .tw-age-input::-moz-range-thumb { height: 13px; width: 13px; border-radius: 50%; background: #fff; border: 5px solid #2d6cdf; box-shadow: 0 2px 8px #102a4329; cursor: grab; pointer-events: auto; }
+          .tw-age-input::-webkit-slider-thumb { appearance: none; -webkit-appearance: none; height: 22px; width: 22px; border-radius: 50%; background: #fff; border: 5px solid var(--tw-picker-accent,#191919); box-shadow: 0 2px 8px #102a4329; cursor: grab; pointer-events: auto; }
+          .tw-age-input::-moz-range-thumb { height: 13px; width: 13px; border-radius: 50%; background: #fff; border: 5px solid var(--tw-picker-accent,#191919); box-shadow: 0 2px 8px #102a4329; cursor: grab; pointer-events: auto; }
           .tw-age-input::-moz-range-track { background: transparent; }
         `}</style>
-      </div> : <p className="rounded-xl bg-[#f5f8fc] px-4 py-3 text-sm font-medium leading-6 text-[#6b8097]">연령을 지정하지 않으면 폭넓게 소개 후보를 검토할 수 있어요.</p>}
+      </div> : <p className="rounded-xl bg-[var(--tw-picker-surface,#f5f5f1)] px-4 py-3 text-sm font-medium leading-6 text-[var(--tw-picker-muted,#666661)]">연령을 지정하지 않으면 폭넓게 소개 후보를 검토할 수 있어요.</p>}
     </div>
   );
 }
@@ -288,21 +229,21 @@ function ProfileSummary({ form, compact = false }) {
   const age = formatFullAgeLabel({ birth: form.identityVerifiedData?.birth, birthYear: form.birthYear });
   const photoUrl = useObjectUrl(form.representativePhoto);
   return (
-    <div className="overflow-hidden rounded-2xl border border-[#e1e7f0] bg-white shadow-[0_10px_28px_rgba(15,42,67,0.06)]">
-      <div className="flex gap-4 bg-[#f5f8fe] p-4 sm:p-5">
+    <div className="overflow-hidden rounded-2xl border border-[#deded9] bg-white shadow-[0_10px_28px_rgba(15,42,67,0.06)]">
+      <div className="flex gap-4 bg-[#f5f5f1] p-4 sm:p-5">
         {photoUrl ? (
           <img src={photoUrl} alt="내 대표사진" className="h-[125px] w-[100px] shrink-0 rounded-xl object-cover sm:h-[145px] sm:w-[116px]" />
         ) : (
-          <div className="flex h-[125px] w-[100px] shrink-0 items-center justify-center rounded-xl bg-[#e4ecf9] text-3xl">💙</div>
+          <div className="flex h-[125px] w-[100px] shrink-0 items-center justify-center rounded-xl bg-[#f5f5f1] text-3xl">💙</div>
         )}
         <div className="flex min-w-0 flex-col justify-center gap-2">
-          <span className="text-[11px] font-extrabold tracking-[0.15em] text-[#3268d9]">MY PROFILE</span>
-          <div className="break-words text-xl font-extrabold text-[#142b40]">{form.nickname || form.name || "나의 프로필"}</div>
-          <div className="text-sm font-semibold text-[#697e94]">{age}{form.height ? ` · ${form.height}cm` : ""}</div>
-          {form.introduction ? <div className="line-clamp-2 text-xs leading-5 text-[#607589]">{form.introduction}</div> : null}
+          <span className="text-[11px] font-extrabold tracking-[0.15em] text-[#191919]">MY PROFILE</span>
+          <div className="break-words text-xl font-extrabold text-[#191919]">{form.nickname || form.name || "나의 프로필"}</div>
+          <div className="text-sm font-semibold text-[#666661]">{age}{form.height ? ` · ${form.height}cm` : ""}</div>
+          {form.introduction ? <div className="line-clamp-2 text-xs leading-5 text-[#191919]">{form.introduction}</div> : null}
         </div>
       </div>
-      <div className="grid gap-2.5 p-4 text-sm font-semibold text-[#536b80] sm:p-5">
+      <div className="grid gap-2.5 p-4 text-sm font-semibold text-[#191919] sm:p-5">
         {form.jobCategory ? <div>💼 {form.jobCategory}</div> : null}
         {form.activityAreas?.length ? <div>📍 {form.activityAreas.join(" · ")}</div> : null}
         {form.availableTimeSlots?.length ? <div>☕ {form.availableTimeSlots.join(" · ")}</div> : null}
@@ -312,373 +253,169 @@ function ProfileSummary({ form, compact = false }) {
   );
 }
 
-function Frame({ screen, form, title, description, children, onBack, onNext, nextLabel = "계속하기", nextDisabled = false, optional = false, onSkip }) {
-  const stageIndex = Math.max(0, STAGE_META.findIndex((stage) => stage.screens.includes(screen)));
-  const showProgress = screen !== "welcome";
+function Frame({ screen, title, description, children, onBack, onNext, nextLabel = "다음", nextDisabled = false }) {
+  useEffect(() => { document.getElementById("tw-register-title")?.focus({ preventScroll:true }); }, [screen]);
+  const stageIndex=Math.max(0,REGISTER_STAGES.findIndex(stage=>stage.screens.includes(screen)));
+  const stage=REGISTER_STAGES[stageIndex];
+  const icons=[FiMapPin,FiShield,FiUser,FiCheckCircle];
+  return <main className="tw-register-flow"><div className="tw-register-shell">
+    <div className="tw-register-progress" aria-label="필수 신청 진행">
+      <button type="button" onClick={onBack} aria-label={screen==="meeting"?"투윅스 홈으로":"이전 화면"}><FiArrowLeft/></button>
+      <div><ol style={{"--tw-stage-progress":`${(stageIndex/(REGISTER_STAGES.length-1))*100}%`}}>{REGISTER_STAGES.map((item,i)=>{const Icon=icons[i];return <li key={item.label} aria-current={i===stageIndex?"step":undefined} className={i<stageIndex?"is-complete":i===stageIndex?"is-current":""}><span>{i<stageIndex?<FiCheck aria-label="완료"/>:<Icon aria-hidden="true"/>}</span><b>{item.label}</b></li>;})}</ol><p>{stage.label} · {stage.screens.indexOf(screen)+1}/{stage.screens.length}</p></div>
+    </div>
+    <section key={screen} className={`tw-register-panel register-panel-enter tw-register-screen-${screen}`}>
+      {screen==="meeting"?<div className="tw-register-entry"><strong>무료 회원가입</strong><p>👤 남성 1987~1999년생 · 여성 성인 · 미혼·싱글</p></div>:null}
+      <div className="tw-register-heading"><div><h1 tabIndex={-1} id="tw-register-title">{title}</h1>{description?<p>{description}</p>:null}</div><img src={screen === "identity" ? WICKY_POSES.phone : ["review","consent"].includes(screen) ? WICKY_POSES.success : screen === "occupation" ? WICKY_POSES.search : WICKY_POSES.welcome} width="43" height="43" alt=""/></div>
+      <div className="tw-register-content">{children}</div>
+      <div className="tw-register-actions">{onNext?<button type="button" disabled={nextDisabled} onClick={onNext} className="tw-register-next">{nextLabel}<FiChevronRight aria-hidden="true"/></button>:null}</div>
+    </section>
+  </div></main>;
+}
 
-  return (
-    <main className="flex min-h-[calc(100dvh-64px)] bg-[#f4f6f8] md:min-h-[calc(100dvh-72px)] sm:px-5">
-      <div className="mx-auto flex min-h-[calc(100dvh-64px)] w-full max-w-[640px] flex-col md:min-h-[calc(100dvh-72px)]">
-        {showProgress ? (
-          <div className="sticky top-[64px] z-20 border-b border-[#e5eaf0] bg-[#f4f6f8]/96 px-3 py-3 backdrop-blur md:top-[72px] sm:px-0">
-            <div className="flex items-center gap-3">
-              <button
-                type="button"
-                onClick={onBack}
-                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[9px] border border-[#d7dee7] bg-white text-[#405a72] transition hover:border-[#9eb7d7]"
-                aria-label="이전"
-              >
-                <FiArrowLeft />
-              </button>
-              <div className="min-w-0 flex-1">
-                <div className="mb-2 flex justify-between text-[11px] font-bold text-[#748596]">
-                  <span>{stageIndex + 1}. {STAGE_META[stageIndex]?.label}</span>
-                  <span>{stageIndex + 1}/5</span>
-                </div>
-                <div className="h-1.5 overflow-hidden rounded-full bg-[#dfe5ec]">
-                  <div
-                    className="h-full rounded-full bg-[#2d6cdf] transition-all duration-500"
-                    style={{ width: `${(REGISTER_SCREENS.indexOf(screen) / (REGISTER_SCREENS.length - 1)) * 100}%` }}
-                  />
-                </div>
-              </div>
-            </div>
-          </div>
-        ) : null}
-
-        <section
-          key={screen}
-          className="register-panel-enter flex flex-1 flex-col bg-white px-3 py-5 sm:my-2 sm:rounded-[14px] sm:border sm:border-[#e1e7ee] sm:px-5 sm:py-5 sm:shadow-[0_10px_30px_rgba(15,42,67,0.05)] "
-        >
-          <div>
-            {optional ? (
-              <span className="mb-3 inline-flex rounded-[8px] bg-[#f0f4f8] px-2.5 py-1 text-xs font-bold text-[#5d7185]">
-                선택사항
-              </span>
-            ) : null}
-            <h1 className="whitespace-pre-line break-keep text-[26px] font-extrabold leading-[1.24] tracking-[-0.04em] text-[#102a43] sm:text-[30px]">
-              {title}
-            </h1>
-            {description ? (
-              <p className="mt-3 whitespace-pre-line break-keep text-sm font-medium leading-6 text-[#687b8e] sm:text-[15px]">
-                {description}
-              </p>
-            ) : null}
-            <WickyGuide screen={screen} form={form} />
-          </div>
-
-          <div className="mt-6">{children}</div>
-
-          <div className="mt-auto flex gap-3 pt-8">
-            {optional && onSkip ? (
-              <button
-                type="button"
-                onClick={onSkip}
-                className="h-14 flex-1 rounded-[10px] border border-[#d5dde6] bg-white font-bold text-[#5d7185] transition border-solid  hover:bg-[#f8fafc]"
-              >
-                건너뛰기
-              </button>
-            ) : null}
-            {onNext ? (
-              <button
-                type="button"
-                disabled={nextDisabled}
-                onClick={onNext}
-                className="flex h-14 flex-[1.6] items-center justify-center gap-2 rounded-[10px] bg-[#1769d2] font-extrabold text-white transition hover:bg-[#1259b5] active:translate-y-px disabled:cursor-not-allowed disabled:bg-[#b8c4d0]"
-              >
-                {nextLabel}<FiChevronRight />
-              </button>
-            ) : null}
-          </div>
-        </section>
-      </div>
-
-      <style jsx global>{`
-        @keyframes registerPanelIn {
-          from { opacity: 0; transform: translateY(10px); }
-          to { opacity: 1; transform: translateY(0); }
-        }
-        .register-panel-enter { animation: registerPanelIn .28s cubic-bezier(.2,.75,.25,1) both; }
-        @media (prefers-reduced-motion: reduce) {
-          .register-panel-enter { animation: none !important; }
-        }
-      `}</style>
-    </main>
-  );
+function Group({ title, children }) {
+  return <div className="tw-register-group"><h2>{title}</h2>{children}</div>;
+}
+function ValueSelect({ label, options, field, form, update, error }) {
+  return <label className="tw-register-label" data-tw-field="true">{label}<select aria-invalid={Boolean(error)} value={form[field] || ""} onChange={e => update(field, e.target.value)}><option value="">선택해주세요</option>{options.map(item => <option key={optionValue(item)} value={optionValue(item)}>{optionLabel(item)}</option>)}</select><FieldError>{error}</FieldError></label>;
 }
 
 export default function ConversationalRegisterFlow({
   screen, form, setForm, errors, onBack, onNext, onIdentityVerify, identityLoading, identityError,
-  existingApplication = false, existingApplicationReason = "phone", onOpenDashboard, onResetIdentity, onSubmit, submitting,
+  existingApplication = false, existingApplicationReason = "phone", onOpenDashboard, onResetIdentity, onSubmit, submitting, onEdit,
 }) {
-  const update = (key, value) => setForm((prev) => ({ ...prev, [key]: value }));
-  const updateConsents = (changes) => setForm((prev) => ({ ...prev, consents: { ...prev.consents, ...changes } }));
-  const age = formatFullAgeLabel({ birth: form.identityVerifiedData?.birth, birthYear: form.birthYear });
+  const update = (key, value) => setForm(prev => ({ ...prev, [key]: value }));
+  const updateConsents = changes => setForm(prev => ({ ...prev, ...(changes.religionSensitive === false ? {religion:"",religionPreference:""} : {}), consents: { ...prev.consents, ...changes } }));
   const verified = form.phoneVerified === true && form.identityVerifiedData?.verified === true;
-  const hasRequiredConsents = ["privacy", "profileContact", "noShowDeposit", "falseInfo"].every((key) => form.consents?.[key] === true);
+  const hasRequiredConsents = ["privacy", "profileContact", "noShowDeposit", "falseInfo"].every(key => form.consents?.[key] === true);
+  const frame = { screen, onBack, onNext };
 
-  if (screen === "welcome") return (
-    <Frame form={form}
-      screen={screen}
-      title={"우리동네 사는 내 스타일,\n실제 만남까지."}
-      onNext={onNext}
-      nextLabel="본인인증부터 시작하기"
-    />
-  );
+  if (screen === "meeting") return <Frame {...frame} title="어디에서 만나볼까요?" description="편하게 갈 수 있는 곳을 골라주세요." nextLabel="다음">
+    <ChoiceGrid options={ACTIVITY_AREAS} value={form.activityAreas} multiple max={5} onChange={areas => setForm(prev => ({ ...prev, activityAreas: areas, preferredArea: areas.includes(prev.preferredArea) ? prev.preferredArea : (areas[0] || "") }))}/>
+    <FieldError>{errors.activityAreas}</FieldError>
+    {form.activityAreas?.length > 1 ? <Group title="그중 가장 편한 지역은?"><ChoiceGrid options={form.activityAreas} value={form.preferredArea} onChange={v => update("preferredArea", v)}/><FieldError>{errors.preferredArea}</FieldError></Group> : null}
+  </Frame>;
 
-  if (screen === "identity") return (
-    <Frame form={form}
-      screen={screen}
-      title="휴대폰 번호로 본인인증을 진행해주세요."
-      onBack={onBack}
-      onNext={existingApplication ? undefined : (verified ? onNext : onIdentityVerify)}
-      nextLabel={verified ? "계속하기" : identityLoading ? "인증 준비 중..." : "본인인증하기"}
-      nextDisabled={identityLoading}
-    >
-      {existingApplication ? (
-        <div className="rounded-[12px] border border-[#dfe5ec] bg-[#f8fafc] p-5">
-          <div className="text-base font-extrabold text-[#102a43]">
-            {existingApplicationReason === "identity" ? "이전에 등록된 본인인증 정보가 있어요." : "이미 신청한 연락처예요."}
+  if (screen === "availability") return <Frame {...frame} title="언제 만나면 좋을까요?" description="실제로 가능한 시간대를 모두 골라주세요." nextLabel={verified ? "다음" : "본인인증하고 계속하기"}>
+    <ChoiceGrid columns={2} options={TIME_SLOTS} value={form.availableTimeSlots} multiple onChange={v => update("availableTimeSlots", v)}/><FieldError>{errors.availableTimeSlots}</FieldError>
+    <details className={styles.card + " mt-4"}>
+      <summary className={styles.cardHeading + " justify-between !min-h-11 !p-3"}>
+        <span className="text-sm font-bold">어떤 사람을 만나고 싶나요? <span className="text-xs font-normal text-[#666661]">선택</span></span>
+        <FiChevronDown aria-hidden="true" />
+      </summary>
+      <div className={styles.cardBody + " space-y-4 border-t border-solid border-[#deded9] p-3"}>
+        <PriorityFields value={form.idealPriorities} onChange={(value) => update("idealPriorities", value)} />
+        {form.idealPriorities?.includes("외적 호감") && (
+          <div>
+            <p className="mb-2 text-sm font-semibold">어떤 인상에 끌리나요?</p>
+            <Chips items={experience.IMPRESSIONS} selected={form.idealImpressions} onChange={(value) => update("idealImpressions", value)} />
           </div>
-          <p className="mt-2 break-keep text-sm leading-6 text-[#62778a]">
-            {existingApplicationReason === "identity"
-              ? "번호를 변경한 이력이 있다면 기존 신청서 확인이 필요해요. 신청현황에서 조회되지 않을 경우 고객센터로 문의해주세요."
-              : "기존 신청현황에서 확인해주세요. 조회되지 않으면 고객센터에 문의해주세요."}
-          </p>
-          <div className="mt-5 grid gap-2 sm:grid-cols-2">
-            {existingApplicationReason === "identity" ? (
-              <a href="https://open.kakao.com/o/sAJwMNCe" target="_blank" rel="noopener noreferrer"
-                className="flex h-12 items-center justify-center rounded-[10px] bg-[#1769d2] text-sm font-extrabold text-white">신청 내역 문의하기</a>
-            ) : (
-              <button type="button" onClick={onOpenDashboard} className="h-12 rounded-[10px] bg-[#1769d2] text-sm font-extrabold text-white">신청 현황 조회</button>
-            )}
-            <button type="button" onClick={onResetIdentity} className="h-12 rounded-[10px] border border-[#d5dde6] bg-white text-sm font-bold text-[#405a72]">번호 다시 입력</button>
-          </div>
-        </div>
-      ) : (
-        <div>
-          <div className="mb-2 text-sm font-bold text-[#2f475e]">휴대폰 번호</div>
-          <TextField
-            value={form.phone}
-            onChange={(value) => update("phone", formatPhone(value))}
-            placeholder="010-0000-0000"
-            inputMode="numeric"
-            disabled={verified}
-            error={errors.phone || errors.phoneVerify || identityError}
+        )}
+        <div className="space-y-2 border-t border-solid border-[#deded9] pt-3">
+          <p className="text-sm font-semibold">꼭 맞아야 하는 조건이 있나요?</p>
+          <Chips
+            items={["연령 범위", "비흡연"]}
+            selected={form.strictPreferences}
+            max={2}
+            onChange={(value) => setForm((current) => ({
+              ...current,
+              strictPreferences: value,
+              ...(value.includes("연령 범위") ? {
+                preferredAgeMin: current.preferredAgeMin || "20",
+                preferredAgeMax: current.preferredAgeMax || "55",
+              } : {}),
+              rangeHint: value.length > (current.strictPreferences || []).length
+                ? "조건이 구체적일수록 소개 가능한 상대가 줄어들 수 있어요."
+                : "소개 가능한 상대의 범위가 넓어질 수 있어요.",
+            }))}
           />
-          {verified ? <p className="mt-3 text-sm font-semibold text-[#1769d2]">본인인증 완료</p> : null}
-        </div>
-      )}
-    </Frame>
-  );
-
-  if (screen === "basic") return (
-    <Frame form={form} screen={screen} title="기본정보를 확인해볼게요." onBack={onBack} onNext={onNext}>
-      <div className="rounded-2xl border border-[#e2e9f3] bg-[#f8fafc] p-4">
-        <div className="mb-3 flex items-center gap-2 text-xs font-bold text-[#537293]"><FiCheck /> 본인인증 정보</div>
-        <div className="grid gap-3 sm:grid-cols-3">
-          <div>
-            <div className="mb-1.5 text-xs text-[#8999aa]">이름</div>
-            {form.identityVerifiedData?.name ? <div className="font-extrabold text-[#223951]">{form.name}</div>
-              : <TextField value={form.name} onChange={(v) => update("name", v)} placeholder="이름" error={errors.name} />}
-          </div>
-          <div>
-            <div className="mb-1.5 text-xs text-[#8999aa]">성별</div>
-            {form.identityVerifiedData?.gender ? <div className="font-extrabold text-[#223951]">{form.gender === "male" ? "남성" : "여성"}</div>
-              : <><ChoiceGrid options={[{ label: "남성", value: "male" }, { label: "여성", value: "female" }]} value={form.gender} onChange={(v) => update("gender", v)} /><FieldError>{errors.gender}</FieldError></>}
-          </div>
-          <div>
-            <div className="mb-1.5 text-xs text-[#8999aa]">출생연도</div>
-            {form.identityVerifiedData?.birth ? <div className="font-extrabold text-[#223951]">{form.birthYear}년생</div>
-              : <TextField value={form.birthYear} onChange={(v) => update("birthYear", v.replace(/[^0-9]/g, "").slice(0, 4))} placeholder="출생연도" inputMode="numeric" error={errors.birthYear} />}
-          </div>
+          {form.strictPreferences?.includes("연령 범위") && (
+            <AgeRangePicker
+              min={form.preferredAgeMin}
+              max={form.preferredAgeMax}
+              onChange={(min, max) => setForm((current) => ({
+                ...current,
+                preferredAgeMin: min,
+                preferredAgeMax: max,
+                rangeHint: Number(max) - Number(min) < Number(current.preferredAgeMax) - Number(current.preferredAgeMin)
+                  ? "소개 가능한 상대가 줄어들 수 있어요."
+                  : "소개 가능한 상대의 범위가 넓어질 수 있어요.",
+              }))}
+            />
+          )}
+          {form.rangeHint && <p role="status" className="text-xs leading-5 text-[#666661]">{form.rangeHint}</p>}
         </div>
       </div>
-      <div className="mt-6" data-tw-field="true">
-        <div className="mb-2 text-sm font-bold text-[#29445d]">키 <span className="text-[#3268d9]">· 필수</span></div>
-        <div className="relative">
-          <input type="text" inputMode="numeric" maxLength={3} value={form.height || ""}
-            onChange={(e) => update("height", e.target.value.replace(/[^0-9]/g, "").slice(0, 3))}
-            placeholder="예: 175"
-            className="h-14 w-full rounded-xl border border-[#d5dde6] bg-white px-4 pr-12 text-base font-semibold text-[#142b40] outline-none transition focus:border-[#2d6cdf] focus:ring-2 focus:ring-[#2d6cdf]/10" />
-          <span className="pointer-events-none absolute right-4 top-4 font-bold text-[#75899d]">cm</span>
-        </div>
-        <FieldError>{errors.height}</FieldError>
+    </details>
+    <IntroductionConditionsCard form={form} compact/>
+  </Frame>;
+
+  if (screen === "identity") return <Frame {...frame} title={verified ? "본인확인을 마쳤어요." : "내 소개를 준비해볼까요?"} description="안전한 만남을 위한 본인확인이에요." onNext={existingApplication ? undefined : verified ? onNext : onIdentityVerify} nextLabel={verified ? "프로필 작성하기" : identityLoading ? "인증 준비 중…" : "본인인증하고 계속하기"} nextDisabled={identityLoading}>
+    <IntroductionConditionsCard form={form} compact/>
+    {existingApplication ? <div className="tw-register-notice"><h2>{existingApplicationReason === "identity" ? "기존 신청 정보를 확인해야 해요." : "이미 신청한 연락처예요."}</h2><p>{existingApplicationReason === "identity" ? "신청한 기억이 없거나 연락처를 변경했다면 고객센터로 문의해주세요." : "기존 신청현황에서 이어서 확인할 수 있어요."}</p><div className="flex flex-wrap gap-4">{existingApplicationReason === "identity" ? <a href="https://open.kakao.com/o/sAJwMNCe" target="_blank" rel="noopener noreferrer">신청 내역 문의하기</a> : <button type="button" onClick={onOpenDashboard}>내 신청현황</button>}<button type="button" onClick={onResetIdentity}>번호 다시 입력</button></div></div>
+    : <label className="tw-register-label">휴대폰 번호<TextField value={form.phone} onChange={v => update("phone", formatPhone(v))} placeholder="010-0000-0000" inputMode="tel" disabled={verified} error={errors.phone || errors.phoneVerify || identityError}/></label>}
+    <div className="tw-register-privacy-capsules"><span><FiShield/> 실명·인증자료 비공개</span><span>🔒 연락처는 만남 후 상호 동의 시</span></div>
+  </Frame>;
+
+  if (screen === "basic") return <Frame {...frame} title="기본정보를 확인해주세요." description="인증으로 확인된 정보는 자동으로 채웠어요.">
+    <div className="tw-register-identity-summary">
+      {form.identityVerifiedData?.name ? <p>이름 <strong>{form.name}</strong></p> : <label className="tw-register-label">이름<TextField value={form.name} onChange={v => update("name", v)} placeholder="이름" error={errors.name}/></label>}
+      {form.identityVerifiedData?.gender ? <p>성별 <strong>{form.gender === "male" ? "남성" : "여성"}</strong></p> : <Group title="성별"><ChoiceGrid options={[{label:"남성",value:"male"},{label:"여성",value:"female"}]} value={form.gender} onChange={v => setForm(prev => ({ ...prev, gender: v, birthYear: "" }))}/><FieldError>{errors.gender}</FieldError></Group>}
+      {form.identityVerifiedData?.birth ? <p>출생연도 <strong>{form.birthYear}년생</strong><FieldError>{errors.birthYear}</FieldError></p> : <label className="tw-register-label">출생연도<SlimSelect value={form.birthYear} onChange={v => update("birthYear", v)} options={eligibleBirthYears(form.gender)} placeholder="출생연도 선택" error={errors.birthYear}/></label>}
+    </div>
+    <Group title="키"><SlimSelect value={form.height} onChange={v => update("height", v)} options={Array.from({length: MAX_HEIGHT - MIN_HEIGHT + 1}, (_, i) => MAX_HEIGHT - i)} placeholder="키 선택" suffix="cm" error={errors.height}/></Group>
+    <label className="tw-register-checkbox"><input type="checkbox" checked={form.maritalStatus === "single"} onChange={e => update("maritalStatus", e.target.checked ? "single" : "")}/><span>미혼·싱글이며 현재 교제 중인 상대가 없습니다.</span></label><FieldError>{errors.maritalStatus}</FieldError>
+  </Frame>;
+
+  if (screen === "introduction") return <Frame {...frame} title="나를 소개해주세요." description="닉네임과 짧은 소개만 적어주세요. 회사·학교명과 연락처는 넣지 말아주세요.">
+    <label className="tw-register-label">닉네임<TextField value={form.nickname} onChange={v => update("nickname", v)} placeholder="상대에게 보여줄 닉네임" maxLength={20} error={errors.nickname}/></label>
+    <details className={styles.card + " my-4"}>
+      <summary className={styles.cardHeading + " justify-between !min-h-11 !p-3"}>
+        <span className="text-sm font-bold">나를 닮은 매력 고르기 <span className="text-xs font-normal text-[#666661]">선택 · 최대 3개</span></span>
+        <FiChevronDown aria-hidden="true" />
+      </summary>
+      <div className={styles.cardBody + " border-t border-solid border-[#deded9] p-3"}>
+        <Chips items={Object.keys(experience.CHARMS)} selected={form.charmTypes} onChange={(value) => update("charmTypes", value)} />
       </div>
-      <div className="mt-6">
-        <div className="mb-3 text-sm font-bold text-[#29445d]">현재 미혼·싱글이신가요?</div>
-        <ChoiceGrid columns={1} options={[{ label: "네, 미혼·싱글입니다", value: "single" }]} value={form.maritalStatus} onChange={(v) => update("maritalStatus", v)} />
-        <FieldError>{errors.maritalStatus}</FieldError>
-      </div>
-    </Frame>
-  );
+    </details>
+    <label className="tw-register-label" data-tw-field="true">자기소개<textarea value={form.introduction || ""} onChange={e => update("introduction", e.target.value)} maxLength={MAX_INTRO_LENGTH} rows={3} placeholder="예: 주말에는 동네 카페와 산책길을 찾아다녀요. 편안하게 대화할 분을 만나고 싶어요."/><span className="tw-register-hint">{introCharacterCount(form.introduction)}/{MAX_INTRO_LENGTH}자 · 최소 {MIN_INTRO_LENGTH}자</span><FieldError>{errors.introduction}</FieldError></label>
+  </Frame>;
 
-  if (screen === "profile") return (
-    <Frame form={form} screen={screen} title="어떤 사진으로 소개할까요?" onBack={onBack} onNext={onNext}>
-      <PhotoUploadGrid representativePhoto={form.representativePhoto} additionalPhotos={form.additionalPhotos}
-        setForm={setForm} error={errors.representativePhoto || errors.additionalPhotos} />
-    </Frame>
-  );
+  if (screen === "profile") return <Frame {...frame} title="사진으로 먼저 인사해요." description="얼굴·전신·일상 사진, 3장 이상을 담아주세요."><PhotoUploadGrid compact representativePhoto={form.representativePhoto} additionalPhotos={form.additionalPhotos} setForm={setForm} error={errors.representativePhoto || errors.additionalPhotos}/></Frame>;
 
-  if (screen === "introduction") return (
-    <Frame form={form} screen={screen} title="나를 어떻게 소개할까요?" onBack={onBack} onNext={onNext}>
-      <div data-tw-field="true">
-        <div className="mb-2 text-sm font-bold text-[#29445d]">닉네임</div>
-        <TextField value={form.nickname} onChange={(v) => update("nickname", v)} placeholder="상대방에게 보여줄 이름" maxLength={20} error={errors.nickname} />
-      </div>
-      <div className="mt-7" data-tw-field="true">
-        <div className="mb-2 text-sm font-bold text-[#29445d]">짧은 자기소개</div>
-        <textarea value={form.introduction || ""} onChange={(e) => update("introduction", e.target.value)} maxLength={80} rows={3}
-          placeholder="예: 퇴근 후 산책과 맛집 탐방을 좋아해요 :)"
-          className="resize-none rounded-xl border border-[#d5dde6] bg-white p-4 text-sm font-semibold leading-6 outline-none focus:border-[#2d6cdf] w-[stretch]" />
-        <div className="mt-1 text-right text-xs font-medium text-[#8a9aab]">{(form.introduction || "").length}/80</div>
-        <FieldError>{errors.introduction}</FieldError>
-      </div>
-    </Frame>
-  );
+  if (screen === "occupation") return <Frame {...frame} title="직업과 학력을 알려주세요." description="정확한 회사·학교명과 인증자료는 운영자만 확인해요.">
+    <div className="tw-occupation-grid"><ValueSelect label="직업군" options={JOB_CATEGORIES} field="jobCategory" form={form} update={update} error={errors.jobCategory}/>
+    {form.jobCategory === "회사원" ? <ValueSelect label="회사 유형" options={COMPANY_SCALE_OPTIONS} field="companyScale" form={form} update={update} error={errors.companyScale}/> : null}
+    <label className="tw-register-label tw-span-two">회사·기관·직업 상세<TextField value={form.organizationName} onChange={v => update("organizationName", v)} placeholder={form.jobCategory === "학생" ? "학교명" : "회사명 또는 활동명"} maxLength={60} error={errors.organizationName}/></label>
+    <label className="tw-register-label tw-span-two" data-tw-field="true">직업 인증자료<span className="tw-document-upload"><FiUploadCloud aria-hidden="true"/><span><b>{form.verificationDocument ? "인증자료 변경" : "인증자료 첨부"}</b><small>{form.verificationDocument?.name || "눌러서 사진을 선택해주세요"}</small></span><input aria-label="직업 인증자료 첨부" type="file" accept="image/png,image/jpeg,image/jpg,image/webp,image/heic,image/heif,.heic,.heif" onChange={e => update("verificationDocument", e.target.files?.[0] || null)}/></span><span className="tw-register-hint">명함·사원증·학생증 등 · 큰 이미지는 자동으로 줄여요(원본 50MB까지). 불필요한 개인정보는 가려주세요.</span><FieldError>{errors.verificationDocument}</FieldError></label>
+    <ValueSelect label="최종학력" options={EDUCATION_OPTIONS} field="educationLevel" form={form} update={update} error={errors.educationLevel}/><SchoolAutocomplete value={form.schoolName} onChange={v => update("schoolName", v)} error={errors.schoolName}/></div>
+  </Frame>;
 
-  if (screen === "job") return (
-    <Frame form={form} screen={screen} title="어떤 일을 하고 계세요?" onBack={onBack} onNext={onNext}>
-      <ChoiceGrid options={JOB_CATEGORIES} value={form.jobCategory} onChange={(v) => update("jobCategory", v)} />
-      <FieldError>{errors.jobCategory}</FieldError>
-      {form.jobCategory === "회사원" ? (
-        <div className="mt-6"><div className="mb-3 text-sm font-bold text-[#29445d]">어떤 회사에서 근무하세요?</div>
-          <ChoiceGrid options={COMPANY_SCALE_OPTIONS} value={form.companyScale} onChange={(v) => update("companyScale", v)} />
-          <FieldError>{errors.companyScale}</FieldError>
-        </div>
-      ) : null}
-    </Frame>
-  );
+  if (screen === "values") return <Frame {...frame} title="관계와 생활을 함께 살펴요." description="내 생각과 평소 생활을 골라주세요.">
+    <ValueSelect label="결혼 의향" options={MARRIAGE_PLAN_OPTIONS} field="marriagePlan" form={form} update={update} error={errors.marriagePlan}/>
+    <ValueSelect label="자녀 계획" options={CHILDREN_PLAN_OPTIONS} field="childrenPlan" form={form} update={update} error={errors.childrenPlan}/>
+    <ValueSelect label="내 흡연 여부" options={SMOKING_OPTIONS} field="smoking" form={form} update={update} error={errors.smoking}/>
+    <ValueSelect label="내 음주 빈도" options={DRINKING_FREQUENCY_OPTIONS} field="drinkingFrequency" form={form} update={update} error={errors.drinkingFrequency}/>
+    <p className="tw-register-hint">✨ 취향·상대 선호는 가입 후 더할 수 있어요.</p>
+  </Frame>;
 
-  if (screen === "jobProof") return (
-    <Frame form={form} screen={screen} title="직업정보를 확인할게요." description="인증자료는 상대에게 공개되지 않아요." onBack={onBack} onNext={onNext}>
-      <div className="mb-5"><div className="mb-2 text-sm font-bold text-[#29445d]">회사·기관·직업 상세</div>
-        <TextField value={form.organizationName} onChange={(v) => update("organizationName", v)} placeholder="회사 또는 활동명" maxLength={60} error={errors.organizationName} />
-      </div>
-      <div data-tw-field="true">
-        <div className="mb-2 text-sm font-bold text-[#29445d]">직업 인증자료</div>
-        <label className="block cursor-pointer rounded-xl border border-dashed border-[#aac0dc] bg-[#f8fafc] p-5 text-center transition hover:bg-[#edf4ff]">
-          <input type="file" accept="image/png,image/jpeg,image/jpg,image/webp" className="hidden" onChange={(e) => update("verificationDocument", e.target.files?.[0] || null)} />
-          <div className="font-extrabold text-[#216b9f]">{form.verificationDocument?.name || "인증자료 선택하기"}</div>
-          <div className="mt-2 text-xs font-medium leading-5 text-[#698094]">명함·사원증·재직증명서·사업자등록증 등</div>
-        </label>
-        <FieldError>{errors.verificationDocument}</FieldError>
-      </div>
-    </Frame>
-  );
+  if (screen === "optional") return <Frame {...frame} title="조금 더 알려주셔도 좋아요." description="선택 입력이에요. 건너뛰어도 가입할 수 있어요." nextLabel="다음"><details className="tw-register-details"><summary>종교·종교 선호 입력 <span>선택</span></summary><div><ConsentAgreementPanel onlyReligion consents={form.consents} onChange={updateConsents}/>{form.consents?.religionSensitive === true ? <><ValueSelect label="내 종교" options={RELIGION_OPTIONS} field="religion" form={form} update={update}/><ValueSelect label="상대 종교 수용 범위" options={RELIGION_PREFERENCE_OPTIONS} field="religionPreference" form={form} update={update}/></> : <p className="tw-register-hint">종교를 입력하려면 선택 동의를 확인해주세요. 동의 없이도 가입할 수 있어요.</p>}</div></details>
+    <details className="tw-register-details"><summary>추천인·가입경로 입력 <span>선택</span></summary><div><ValueSelect label="알게 된 경로" options={SELF_REPORTED_SOURCE_OPTIONS} field="selfReportedSource" form={form} update={update}/>{form.selfReportedSource === "other" ? <TextField value={form.selfReportedSourceDetail} onChange={v => update("selfReportedSourceDetail", v)} placeholder="알게 된 경로" maxLength={60}/> : null}<label className="tw-register-checkbox"><input type="checkbox" checked={form.hasReferrer} onChange={e => update("hasReferrer", e.target.checked)}/><span>추천인이 있어요</span></label>{form.hasReferrer ? <><TextField value={form.referrerName} onChange={v => update("referrerName", v)} placeholder="추천인 이름·닉네임" maxLength={30}/><TextField value={form.referrerPhoneLast4} onChange={v => update("referrerPhoneLast4", v.replace(/\D/g, "").slice(0,4))} placeholder="추천인 연락처 뒤 4자리" inputMode="numeric"/></> : null}</div></details>
+  </Frame>;
 
-  if (screen === "education") return (
-    <Frame form={form} screen={screen} title="어느 학교를 다니셨나요?" onBack={onBack} onNext={onNext}>
-      <div className="mb-6"><div className="mb-3 text-sm font-bold text-[#29445d]">최종학력 <span className="text-[#3268d9]">· 필수</span></div>
-        <ChoiceGrid options={EDUCATION_OPTIONS} value={form.educationLevel} onChange={(value) => update("educationLevel", value)} />
-        <FieldError>{errors.educationLevel}</FieldError>
-      </div>
-      <SchoolAutocomplete value={form.schoolName} onChange={(value) => update("schoolName", value)} error={errors.schoolName} />
-    </Frame>
-  );
+  if (screen === "consent") return <Frame {...frame} title="신청 전 약속을 확인해주세요." nextLabel="내 프로필 확인하기" nextDisabled={!hasRequiredConsents}>
+    <div className="tw-register-privacy"><FiShield aria-hidden="true"/><p>서로 만나기로 했을 때만 매칭비가 발생해요. 양측 수락 후, 일정 조율 전에 입금액을 안내해요.</p></div>
+    <ConsentAgreementPanel consents={form.consents} onChange={updateConsents} error={errors.consents}/>
 
-  if (screen === "traits") return (
-    <Frame form={form} screen={screen} title="어떤 취향을 갖고 계세요?" optional onSkip={onNext} onBack={onBack} onNext={onNext}>
-      <MbtiPicker value={form.mbti} draft={form.mbtiDraft} onChange={(values) => setForm((prev) => ({ ...prev, ...values }))} />
-      <div className="mt-7"><InterestPicker value={form.interests} onChange={(value) => update("interests", value)} /></div>
-    </Frame>
-  );
+  </Frame>;
 
-  if (screen === "meeting") return (
-    <Frame form={form} screen={screen} title="어디에서 만나면 편하세요?" onBack={onBack} onNext={onNext}>
-      <div className="mb-3 flex items-center justify-between gap-2"><div className="text-xs font-semibold text-[#8192a5]">가능한 지역을 골라주세요 · 최대 5개</div>
-        <button type="button" className="text-xs font-extrabold text-[#1769d2]" onClick={() => setForm((prev) => ({ ...prev, activityAreas: [...ACTIVITY_AREAS], preferredArea: ACTIVITY_AREAS.includes(prev.preferredArea) ? prev.preferredArea : "강남구" }))}>전체 선택</button></div>
-      <ChoiceGrid options={ACTIVITY_AREAS} value={form.activityAreas} multiple max={5}
-        onChange={(v) => setForm((prev) => ({ ...prev, activityAreas: v, preferredArea: v.includes(prev.preferredArea) ? prev.preferredArea : (v[0] || "") }))} />
-      <FieldError>{errors.activityAreas}</FieldError>
-      {form.activityAreas?.length > 1 ? (
-        <div className="mt-7"><div className="mb-3 text-sm font-bold text-[#29445d]">그중 가장 편한 지역은?</div>
-          <ChoiceGrid options={form.activityAreas} value={form.preferredArea} onChange={(v) => update("preferredArea", v)} />
-          <FieldError>{errors.preferredArea}</FieldError>
-        </div>
-      ) : null}
-    </Frame>
-  );
-
-  if (screen === "availability") return (
-    <Frame form={form} screen={screen} title="언제가 가장 편하세요?" onBack={onBack} onNext={onNext}>
-      <div className="mb-3 flex justify-end"><button type="button" onClick={() => update("availableTimeSlots", [...TIME_SLOTS])} className="text-xs font-extrabold text-[#1769d2]">전체 선택</button></div>
-      <ChoiceGrid columns={1} options={TIME_SLOTS} value={form.availableTimeSlots} multiple onChange={(v) => update("availableTimeSlots", v)} />
-      <FieldError>{errors.availableTimeSlots}</FieldError>
-    </Frame>
-  );
-
-  if (screen === "midpoint") return <Frame form={form} screen={screen} title="내 소개가 이만큼 완성됐어요!" onBack={onBack} onNext={onNext}><ProfileSummary form={form} compact /></Frame>;
-
-  const valueScreens = {
-    marriage: ["결혼은 어떻게 생각하세요?", MARRIAGE_PLAN_OPTIONS, "marriagePlan"],
-    children: ["자녀 계획은 어떻게 생각하세요?", CHILDREN_PLAN_OPTIONS, "childrenPlan"],
-    smoking: ["흡연 여부를 알려주세요.", SMOKING_OPTIONS, "smoking"],
-    religion: ["종교가 있으신가요?", RELIGION_OPTIONS, "religion"],
-    drinking: ["음주는 얼마나 자주 하시나요?", DRINKING_FREQUENCY_OPTIONS, "drinkingFrequency"],
-  };
-  if (valueScreens[screen]) {
-    const [title, options, key] = valueScreens[screen];
-    return <Frame form={form} screen={screen} title={title} onBack={onBack} onNext={onNext}>
-      <ChoiceGrid columns={1} options={options} value={form[key]} onChange={(value) => update(key, value)} />
-      <FieldError>{errors[key]}</FieldError>
-    </Frame>;
-  }
-
-  if (screen === "preference") return (
-    <Frame form={form} screen={screen} title="어느 연령대가 편하세요?" optional onSkip={onNext} onBack={onBack} onNext={onNext}>
-      <AgeRangePicker min={form.preferredAgeMin} max={form.preferredAgeMax}
-        onChange={(min, max) => setForm((prev) => ({ ...prev, preferredAgeMin: min, preferredAgeMax: max }))} />
-    </Frame>
-  );
-
-  if (screen === "preferenceLifestyle") return (
-    <Frame form={form} screen={screen} title="상대의 생활 습관은요?" optional onSkip={onNext} onBack={onBack} onNext={onNext}>
-      <div className="mb-7">
-        <div className="mb-3 text-sm font-bold text-[#29445d]">상대의 흡연은 어디까지 괜찮으세요?</div>
-        <ChoiceGrid columns={1} options={SMOKING_PREFERENCE_OPTIONS} value={form.smokingPreference} onChange={(value) => update("smokingPreference", value)} />
-      </div>
-      <div>
-        <div className="mb-3 text-sm font-bold text-[#29445d]">상대의 음주는 어디까지 괜찮으세요?</div>
-        <ChoiceGrid columns={1} options={DRINKING_PREFERENCE_OPTIONS} value={form.preferredDrinking} onChange={(value) => update("preferredDrinking", value)} />
-      </div>
-    </Frame>
-  );
-
-  if (screen === "preferenceReligion") return (
-    <Frame form={form} screen={screen} title="상대의 종교는 어떤가요?" optional onSkip={onNext} onBack={onBack} onNext={onNext}>
-      <ChoiceGrid columns={1} options={RELIGION_PREFERENCE_OPTIONS} value={form.religionPreference} onChange={(value) => update("religionPreference", value)} />
-    </Frame>
-  );
-
-  if (screen === "preferenceStyle") return (
-    <Frame form={form} screen={screen} title="어떤 사람에게 마음이 가나요?" description="마음에 드는 스타일을 최대 3개 골라주세요." optional onSkip={onNext} onBack={onBack} onNext={onNext}>
-      <ChoiceGrid options={PREFERRED_STYLE_OPTIONS} value={form.preferredStyles} multiple max={3} onChange={(v) => update("preferredStyles", v)} />
-      <details className="mt-6 rounded-xl border border-[#e2e9f0] bg-[#fafbfd] px-4 py-4">
-        <summary className="cursor-pointer text-sm font-bold text-[#49637a]">선호 직업·추가 조건도 알려주기 <span className="ml-1 text-xs font-medium text-[#90a0af]">(선택)</span></summary>
-        <div className="mt-5"><div className="mb-3 text-sm font-bold text-[#29445d]">선호 직업군 최대 2개</div>
-          <ChoiceGrid options={JOB_CATEGORIES} value={form.preferredJobCategories} multiple max={2} onChange={(v) => update("preferredJobCategories", v)} />
-          <div className="mb-2 mt-5 text-sm font-bold text-[#29445d]">추가로 바라는 점</div>
-          <textarea value={form.additionalPreference || ""} onChange={(e) => update("additionalPreference", e.target.value)} maxLength={300} rows={3}
-            placeholder="예: 주말에 같이 산책할 수 있는 분이면 좋겠어요."
-            className="w-full resize-none rounded-xl border border-[#d5dde6] bg-white p-4 text-sm font-semibold leading-6 outline-none focus:border-[#2d6cdf]" />
-        </div>
-      </details>
-      <p className="mt-4 text-xs leading-5 text-[#8b9cac]">희망 조건은 소개할 분을 검토할 때 참고해요. 모든 조건의 일치를 보장하지는 않아요.</p>
-    </Frame>
-  );
-
-  if (screen === "source") return <Frame form={form} screen={screen} title="투윅스를 어떻게 알게 되셨나요?" optional onSkip={onNext} onBack={onBack} onNext={onNext}><select value={form.selfReportedSource || ""} onChange={(event) => update("selfReportedSource", event.target.value)} className="h-14 w-full rounded-[10px] border border-[#d5dde6] bg-white px-4 font-bold outline-none focus:border-[#2d6cdf]"><option value="">알게 된 경로 (선택)</option>{SELF_REPORTED_SOURCE_OPTIONS.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}</select>{form.selfReportedSource === "other" ? <div className="mt-3"><TextField value={form.selfReportedSourceDetail} onChange={(value) => update("selfReportedSourceDetail", value)} placeholder="알게 된 경로" maxLength={60} /></div> : null}<div className="mt-6 rounded-[12px] border border-[#dce3eb] bg-[#f8fafc] p-4"><div className="font-extrabold text-[#29445d]">추천인이 있으신가요?</div><p className="mt-1 text-xs font-semibold leading-5 text-[#698094]">추천인이 있다면 이름과 연락처 뒤 4자리를 입력해주세요.</p><ChoiceGrid options={[{ label: "없어요", value: "no" }, { label: "추천인이 있어요", value: "yes" }]} value={form.hasReferrer ? "yes" : "no"} onChange={(value) => update("hasReferrer", value === "yes")} />{form.hasReferrer ? <div className="mt-3 grid gap-3 sm:grid-cols-2"><TextField value={form.referrerName} onChange={(value) => update("referrerName", value)} placeholder="추천인 이름·닉네임" maxLength={30} /><TextField value={form.referrerPhoneLast4} onChange={(value) => update("referrerPhoneLast4", value.replace(/[^0-9]/g, "").slice(0, 4))} placeholder="연락처 뒤 4자리" inputMode="numeric" /></div> : null}</div></Frame>;
-
-  if (screen === "consent") return (
-    <Frame form={form} screen={screen} title="마지막으로, 약관을 확인해주세요." onBack={onBack} onNext={onNext}
-      nextLabel="내 프로필 확인하기" nextDisabled={!hasRequiredConsents}>
-      <ConsentAgreementPanel consents={form.consents} onChange={updateConsents} error={errors.consents} gender={form.gender} />
-      <div className="mt-5 flex items-start gap-2 break-keep text-[11px] font-semibold leading-5 text-[#8192a5]">
-        <FiShield className="mt-0.5 shrink-0" /> 인증자료와 연락처는 공개 프로필에 포함되지 않아요.
-      </div>
-    </Frame>
-  );
-
-  return <Frame form={form} screen="review" title="내 소개가 완성됐어요!" onBack={onBack} onNext={onSubmit} nextLabel={submitting ? "안전하게 저장 중..." : "내 소개 준비 완료하기"} nextDisabled={submitting}><ProfileSummary form={form} /></Frame>;
+  return <Frame {...frame} title="마지막으로 확인해주세요." description="접수 후 운영자가 프로필을 검토해요." onNext={onSubmit} nextLabel={submitting ? "안전하게 저장 중…" : "신청 접수하기"} nextDisabled={submitting}><ProfileSummary form={form}/><IntroductionConditionsCard form={form} compact/>
+    <details className="tw-register-review"><summary>직업·생활 기준 확인하기</summary><dl>
+      <div><dt>출생연도 · 키</dt><dd>{form.birthYear}년생 · {form.height}cm</dd></div>
+      <div><dt>직업</dt><dd>{form.jobCategory} · {form.organizationName}</dd></div>
+      <div><dt>학력</dt><dd>{form.educationLevel} · {form.schoolName}</dd></div>
+      <div><dt>결혼 의향</dt><dd>{MARRIAGE_PLAN_OPTIONS.find(i => i.value === form.marriagePlan)?.label}</dd></div>
+      <div><dt>자녀 계획</dt><dd>{CHILDREN_PLAN_OPTIONS.find(i => i.value === form.childrenPlan)?.label}</dd></div>
+      <div><dt>흡연 · 음주</dt><dd>{SMOKING_OPTIONS.find(i => i.value === form.smoking)?.label} · {DRINKING_FREQUENCY_OPTIONS.find(i => i.value === form.drinkingFrequency)?.label}</dd></div>
+      <div><dt>제출 자료</dt><dd>프로필 사진 {[form.representativePhoto,...(form.additionalPhotos || [])].filter(Boolean).length}장 · 인증자료 {form.verificationDocument ? "첨부" : "미첨부"}</dd></div>
+    </dl><div className="flex flex-wrap gap-4">{[["basic","기본정보"],["occupation","직업·학력"],["values","생활 기준"]].map(([key,label]) => <button key={key} type="button" onClick={() => onEdit?.(key)}>{label} 수정</button>)}</div></details></Frame>;
 }

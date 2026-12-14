@@ -21,3 +21,10 @@ test("meeting completion uses real lifecycle terminal states", () => {
   assert.equal(meetingCompleted({ status: "confirmed", feedbackStatus: "" }), false);
 });
 
+
+test("UTM is an allowlisted snapshot and never substitutes validated campaign or referral data", () => {
+  const {sanitizeUtmAttribution}=require("../twoWeeksMarketingAttribution").__test;
+  assert.deepEqual(sanitizeUtmAttribution({first:{source:"ig",medium:"paid",campaign:"11월_커피",phone:"01012345678"},last:{source:"naver",script:"bad"}}),
+    {first:{source:"ig",medium:"paid",campaign:"11월_커피"},last:{source:"naver"}});
+  assert.deepEqual(sanitizeUtmAttribution(null),{first:{},last:{}});
+});

@@ -2,8 +2,10 @@ import { FiCheck, FiCoffee, FiRefreshCw } from "react-icons/fi";
 import MobileFrame from "./MobileFrame";
 
 const PRICE_ITEMS = [
-  { label: "소개비", value: "0원", icon: FiCheck, accent: true },
-  { label: "노쇼 방지 예치금", value: "30,000원", icon: FiRefreshCw },
+  { label: "가입·소개 확인", value: "무료", icon: FiCheck, accent: true },
+  { label: "만남 이용료 · 남녀 공통", value: "5,000원", icon: FiCheck },
+  { label: "만남 보증금 · 남성", value: "20,000원", icon: FiRefreshCw },
+  { label: "만남 보증금 · 여성", value: "10,000원", icon: FiRefreshCw },
   { label: "카페 이용", value: "각자 주문한 음료비", icon: FiCoffee },
 ];
 
@@ -16,12 +18,12 @@ export default function PricingSection() {
             <div>
               <p className="text-xs font-black tracking-[0.08em] text-[#d85b48]">이용 안내</p>
               <h2 className="mt-3 break-keep text-[38px] font-black leading-[1.12] tracking-[-0.06em] text-slate-950 md:text-6xl">
-                오픈기념
+                가입과 소개는 무료,
                 <br />
-                매칭비 무료!
+                만남은 신중하게.
               </h2>
               <p className="mt-5 break-keep text-sm font-medium leading-7 text-slate-600 md:text-base md:leading-8">
-                예치금은 서비스 이용료가 아니라 만남 약속을 위한 보증금입니다. 정상적으로 이용하는 동안 유지되며, 서비스 이용 종료 시 정책에 따라 반환됩니다.
+                신규 요금정책 기준 만남 이용료는 남녀 각 5,000원, 보증금은 남성 20,000원·여성 10,000원입니다. 양쪽이 수락한 뒤 일정 조율 전에 개인별 입금 필요액을 안내합니다. 기존 혜택과 보유 보증금에 따라 실제 입금액은 달라질 수 있으며, 정상 만남 후 보증금 반환을 신청할 수 있습니다.
               </p>
             </div>
 

@@ -121,14 +121,17 @@ export function getProposalLifecycleState({
       endedByCounterpart ||
       (declinedByApplicationId && viewerApplicationId && declinedByApplicationId !== viewerApplicationId)
   );
+  // In a new independent-decision proposal, my saved pass is not the final result.
+  const waitingForIndependentDecision = match?.proposalDecisionPolicy === "independent_until_both_or_deadline_v1" &&
+    matchStatus === "proposed" && proposalStatus !== "declined";
   const applicationDeclined = Boolean(
     proposalAppliesToMatch &&
       clean(application?.matchingStatus) === "declined" &&
       (proposalMatchId || bestMatch?.candidate)
   );
   const declined = Boolean(
-    viewerDeclined ||
-      counterpartDeclined ||
+    (!waitingForIndependentDecision && viewerDeclined) ||
+      (!waitingForIndependentDecision && counterpartDeclined) ||
       matchStatus === "declined" ||
       proposalStatus === "declined" ||
       applicationDeclined
@@ -190,7 +193,7 @@ export function getProposalLifecycleState({
     scheduleProgressed,
     scheduleOpen,
     waitingForCounterpart:
-      !terminal && viewerResponse === "accepted" && counterpartResponse !== "accepted" && !scheduleOpen,
+      !terminal && ["accepted", "declined"].includes(viewerResponse) && !["accepted", "declined"].includes(counterpartResponse) && !scheduleOpen,
     canRespond: !terminal && !FINAL_RESPONSES.has(viewerResponse),
   };
 }
